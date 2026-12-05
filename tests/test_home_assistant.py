@@ -155,6 +155,7 @@ def test_each_feature_defaults_on_and_can_be_disabled(option, variable):
         ("openai-compatible", "http://192.0.2.20:1234/v1", "my-model", ""),
         ("openai", "", "gpt-4o", "example-key"),
         ("anthropic", "", "my-model", "example-key"),
+        ("gemini", "", "gemini-3.5-flash-lite", "example-key"),
         ("disabled", "http://192.0.2.20:11434", "my-model", "example-key"),
     ],
 )
@@ -172,11 +173,14 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         **ENABLED_FEATURES,
         **INGRESS_ENV,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
-        "KEYSTONE_VISION_PROVIDER": provider,
+        "KEYSTONE_VISION_PROVIDER": "openai-compatible" if provider == "gemini" else provider,
     }
     if provider != "disabled":
-        if url:
-            expected["KEYSTONE_VISION_BASE_URL"] = url
+        effective_url = url or (
+            "https://generativelanguage.googleapis.com/v1beta/openai" if provider == "gemini" else ""
+        )
+        if effective_url:
+            expected["KEYSTONE_VISION_BASE_URL"] = effective_url
         if model:
             expected["KEYSTONE_VISION_MODEL"] = model
         if key:

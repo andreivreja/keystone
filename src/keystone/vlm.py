@@ -671,7 +671,12 @@ class VisionClient:
         max_tokens: int | None = None,
     ) -> str:
         base = self.config.base_url.rstrip("/")
-        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        if base.endswith("/chat/completions"):
+            url = base
+        elif base.endswith(("/v1", "/openai")):
+            url = f"{base}/chat/completions"
+        else:
+            url = f"{base}/v1/chat/completions"
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}

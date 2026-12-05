@@ -10,13 +10,13 @@ configuration:
     description: Choose a provider for optional event descriptions.
   vision_base_url:
     name: Vision endpoint
-    description: Set the base URL of your local vision API. Leave blank to skip descriptions with Ollama, or to use the public OpenAI or Anthropic endpoint.
+    description: Set the base URL of your local vision API. Leave blank to skip descriptions with Ollama, or to use the public OpenAI, Anthropic, or Gemini endpoint.
   vision_model:
     name: Vision model
     description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b.
   vision_api_key:
     name: Vision API key
-    description: Required for OpenAI and Anthropic. Optional for OpenAI-compatible endpoints that use bearer tokens.
+    description: Required for OpenAI, Anthropic, and Gemini. Optional for OpenAI-compatible endpoints that use bearer tokens.
   speech_to_text:
     name: Speech-to-Text
     description: Transcribe speech from audio-capable cameras when enabled in Protect.

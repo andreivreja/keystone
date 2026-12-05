@@ -90,7 +90,7 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
         env["KEYSTONE_VISION_PROVIDER"] = "disabled"
         return env
 
-    if provider not in {"ollama", "openai-compatible", "openai", "anthropic"}:
+    if provider not in {"ollama", "openai-compatible", "openai", "anthropic", "gemini"}:
         raise ValueError("Select a supported vision_provider.")
     if provider == "openai-compatible" and not url:
         raise ValueError("Set vision_base_url for the OpenAI-compatible endpoint.")
@@ -109,10 +109,14 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
             raise ValueError("Set vision_base_url to an HTTP(S) URL without credentials.")
     if provider != "ollama" and not model:
         raise ValueError("Set vision_model to the model ID served by the vision provider.")
-    if provider in {"openai", "anthropic"} and not api_key:
+    if provider in {"openai", "anthropic", "gemini"} and not api_key:
         raise ValueError("Set vision_api_key for the hosted vision provider.")
 
-    env["KEYSTONE_VISION_PROVIDER"] = provider
+    if provider == "gemini":
+        env["KEYSTONE_VISION_PROVIDER"] = "openai-compatible"
+        url = url or "https://generativelanguage.googleapis.com/v1beta/openai"
+    else:
+        env["KEYSTONE_VISION_PROVIDER"] = provider
     for key, value in (("BASE_URL", url), ("MODEL", model), ("API_KEY", api_key)):
         if value:
             env[f"KEYSTONE_VISION_{key}"] = value

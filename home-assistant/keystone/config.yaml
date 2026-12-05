@@ -33,7 +33,7 @@ options:
 schema:
   controller_ip: str
   openvino_device: list(AUTO:NPU,GPU,CPU|NPU|GPU|AUTO:GPU,CPU|CPU)
-  vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
+  vision_provider: list(ollama|openai-compatible|openai|anthropic|gemini|disabled)
   vision_base_url: url?
   vision_model: str?
   vision_api_key: password?
