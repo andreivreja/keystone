@@ -26,6 +26,11 @@ RUN set -eu; \
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION} AS base-arm64
 FROM base-${TARGETARCH}
 
+ARG KEYSTONE_REPO=andreivreja/keystone
+ARG KEYSTONE_REF=main
+RUN pip install --no-cache-dir --no-deps --force-reinstall \
+    "https://github.com/${KEYSTONE_REPO}/archive/refs/heads/${KEYSTONE_REF}.tar.gz"
+
 RUN mkdir -p /config \
     && (grep -q '/dev/accel/accel\*' /app/docker/aio-entrypoint.sh \
         || sed -i 's|/dev/kfd;|/dev/kfd /dev/accel/accel*;|' /app/docker/aio-entrypoint.sh)

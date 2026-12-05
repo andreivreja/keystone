@@ -47,7 +47,11 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
         spec = accel.openvino_device.upper()
         wants_migraphx = accel.provider == "migraphx"
         wants_openvino = accel.provider == "openvino" or (accel.provider == "auto" and OPENVINO_EP in providers)
-        wants_openvino_gpu = wants_openvino and (spec == "AUTO" or openvino_targets_gpu(spec))
+        wants_openvino_gpu = wants_openvino and (
+            spec == "AUTO"
+            or openvino_targets_gpu(spec)
+            or any(openvino_targets_gpu(d) for d in accel.openvino_model_devices.values())
+        )
         if accel.provider == "openvino" and OPENVINO_EP not in providers:
             hints.append("Install Keystone's OpenVINO extra in the runtime environment to enable the ONNX Runtime provider.")
         elif wants_openvino:

@@ -302,6 +302,46 @@ def test_create_onnx_session_openvino_auto_and_cache_dir(
     assert sess.get_providers() == [OPENVINO_EP, CPU_EP]
 
 
+def test_openvino_model_devices_override_per_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    accel = AccelerationConfig(
+        provider="openvino",
+        openvino_device="GPU",
+        openvino_model_devices={"aiport:yolox_m": "NPU"},
+        openvino_cache_dir=str(tmp_path / "ov_cache"),
+    )
+    _, npu_label = create_onnx_session(
+        tmp_path / "yolox.onnx", threads=2, acceleration=accel, label="aiport:yolox_m"
+    )
+    _, gpu_label = create_onnx_session(
+        tmp_path / "clip.onnx", threads=2, acceleration=accel, label="clip:vision"
+    )
+    assert npu_label == "OpenVINOExecutionProvider(NPU)"
+    assert gpu_label == "OpenVINOExecutionProvider(GPU)"
+    assert [call["provider_options"][0]["device_type"] for call in env.calls] == ["NPU", "GPU"]
+
+
+def test_openvino_model_devices_config_validation(tmp_path: Path):
+    yml = tmp_path / "config.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\n"
+        "acceleration:\n"
+        "  openvino_device: GPU\n"
+        "  openvino_model_devices:\n"
+        "    aiport:yolox_m: NPU\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(yml)
+    assert loaded.acceleration.openvino_model_devices == {"aiport:yolox_m": "NPU"}
+
+    cfg = Config(state_dir=tmp_path)
+    cfg.acceleration.openvino_model_devices = {"": "NPU"}
+    with pytest.raises(ValueError, match="openvino_model_devices"):
+        cfg.resolve_defaults()
+
+
 def test_openvino_cpu_device_omits_precision(tmp_path: Path):
     opts = build_openvino_provider_options(
         device="CPU", cache_dir=str(tmp_path / "ov"), precision="FP16", threads=3

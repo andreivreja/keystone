@@ -832,7 +832,8 @@ def create_onnx_session(
     )
     if not getattr(acceleration, "enabled", True) or tag in getattr(acceleration, "cpu_models", ()):
         provider_mode = "cpu"
-    device = (getattr(acceleration, "openvino_device", "") or "").strip() or "AUTO:GPU,CPU"
+    model_devices = getattr(acceleration, "openvino_model_devices", None) or {}
+    device = (model_devices.get(tag) or getattr(acceleration, "openvino_device", "") or "").strip() or "AUTO:GPU,CPU"
     cache_dir = (
         str(getattr(acceleration, "openvino_cache_dir", "") or "").strip()
         if acceleration is not None

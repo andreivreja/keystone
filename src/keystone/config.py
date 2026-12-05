@@ -143,6 +143,7 @@ class AccelerationConfig:
     provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
+    openvino_model_devices: dict[str, str] = field(default_factory=dict)  # Per-model OpenVINO device overrides by label
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
     # Pass OpenVINO's GPU_ENABLE_LARGE_ALLOCATIONS=YES on GPU sessions so OpenCL USM
@@ -717,6 +718,17 @@ class Config:
             raise ValueError("acceleration.cpu_models must be a list of model labels")
         acc.cpu_models = [label.strip() for label in acc.cpu_models]
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
+        if not isinstance(acc.openvino_model_devices, dict) or any(
+            not isinstance(label, str)
+            or not label.strip()
+            or not isinstance(device, str)
+            or not device.strip()
+            for label, device in acc.openvino_model_devices.items()
+        ):
+            raise ValueError("acceleration.openvino_model_devices must map model labels to OpenVINO device names")
+        acc.openvino_model_devices = {
+            label.strip(): device.strip() for label, device in acc.openvino_model_devices.items()
+        }
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         acc.openvino_gpu_large_allocations = (
             _as_bool(acc.openvino_gpu_large_allocations)
