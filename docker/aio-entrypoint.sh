@@ -115,7 +115,7 @@ fi
 
 # Use the host's numeric device groups even if the container has no matching names.
 gpu_gids=()
-for device in /dev/dri/renderD* /dev/dri/card* /dev/kfd; do
+for device in /dev/dri/renderD* /dev/dri/card* /dev/kfd /dev/accel/accel*; do
   [ -c "$device" ] || continue
   if gid=$(stat -Lc '%g' "$device"); then
     gpu_gids+=("$gid")

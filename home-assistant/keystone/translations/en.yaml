@@ -2,6 +2,9 @@ configuration:
   controller_ip:
     name: Protect console IP
     description: The LAN IPv4 address of your UniFi Protect console.
+  openvino_device:
+    name: OpenVINO device
+    description: Choose which Intel OpenVINO device runs supported AI models on amd64 hosts. AUTO:NPU,GPU,CPU prefers the NPU and falls back to GPU or CPU when unavailable.
   vision_provider:
     name: Vision provider
     description: Choose a provider for optional event descriptions.

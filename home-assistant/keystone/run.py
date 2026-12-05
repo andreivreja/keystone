@@ -17,6 +17,7 @@ FEATURE_ENV = {
     "face_recognition": "KEYSTONE_FACES_ENABLED",
     "ai_port": "KEYSTONE_AIPORT_ENABLED",
 }
+OPENVINO_DEVICES = {"AUTO:NPU,GPU,CPU", "NPU", "GPU", "AUTO:GPU,CPU", "CPU"}
 # Supervisor proxies Ingress from 172.30.32.2 to a host-network app at the
 # hassio gateway address. Keep the dashboard off the LAN.
 INGRESS_ENV = {
@@ -77,6 +78,10 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
     env |= INGRESS_ENV
     env["KEYSTONE_CONTROLLER_HOST"] = str(address)
+    if openvino_device := option("openvino_device"):
+        if openvino_device not in OPENVINO_DEVICES:
+            raise ValueError("Select a supported openvino_device.")
+        env["KEYSTONE_ACCEL_OPENVINO_DEVICE"] = openvino_device
     provider = option("vision_provider") or "ollama"
     url = option("vision_base_url")
     model = option("vision_model")

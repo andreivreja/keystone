@@ -71,11 +71,28 @@ def test_vision_is_disabled_until_an_endpoint_is_configured():
     }
 
 
-def test_app_requests_gpu_access():
+def test_app_requests_gpu_and_npu_access():
     # Supervisor mounts the host's /dev in every app, but its device cgroup
-    # blocks /dev/dri unless the app requests video access.
+    # blocks /dev/dri unless the app requests video access and /dev/accel/accel0
+    # unless requested in devices.
     manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert manifest["video"] is True
+    assert manifest["devices"] == ["/dev/accel/accel0"]
+    assert manifest["map"] == ["addon_config:rw"]
+
+
+@pytest.mark.parametrize("device", ["AUTO:NPU,GPU,CPU", "NPU", "GPU", "AUTO:GPU,CPU", "CPU"])
+def test_openvino_device_option_maps_to_environment(device):
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["options"]["openvino_device"] == "AUTO:NPU,GPU,CPU"
+    assert manifest["schema"]["openvino_device"] == "list(AUTO:NPU,GPU,CPU|NPU|GPU|AUTO:GPU,CPU|CPU)"
+    env = app_environment({"controller_ip": CONSOLE_IP, "openvino_device": device})
+    assert env["KEYSTONE_ACCEL_OPENVINO_DEVICE"] == device
+
+
+def test_invalid_openvino_device_is_rejected():
+    with pytest.raises(ValueError, match="openvino_device"):
+        app_environment({"controller_ip": CONSOLE_IP, "openvino_device": "TPU"})
 
 
 def test_dashboard_uses_the_ingress_port_supervisor_assigned(monkeypatch):

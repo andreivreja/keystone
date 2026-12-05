@@ -8,10 +8,29 @@
 # runs that release's image. Builds outside Supervisor use the latest release.
 ARG BUILD_VERSION=latest
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION}-intel AS base-amd64
+# Intel NPU user-space Level Zero driver and compiler (host kernel provides intel_vpu).
+ARG NPU_DRIVER_VERSION=v1.39.1
+ARG NPU_DRIVER_ARCHIVE=linux-npu-driver-v1.39.1.20261119-44517102376-ubuntu2404.tar.gz
+RUN set -eu; \
+    temp_dir=$(mktemp -d); \
+    trap 'rm -rf "$temp_dir"' EXIT; \
+    install -d -o _apt -m 0755 "$temp_dir"; \
+    /usr/lib/apt/apt-helper download-file \
+        "https://github.com/intel/linux-npu-driver/releases/download/${NPU_DRIVER_VERSION}/${NPU_DRIVER_ARCHIVE}" \
+        "$temp_dir/npu.tar.gz"; \
+    tar -xzf "$temp_dir/npu.tar.gz" -C "$temp_dir"; \
+    rm -f "$temp_dir"/*-dbgsym_*.deb; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends "$temp_dir"/*.deb; \
+    rm -rf /var/lib/apt/lists/*
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION} AS base-arm64
 FROM base-${TARGETARCH}
 
-ENV KEYSTONE_EMBEDDINGS_QUANTIZATION=int8 \
+RUN mkdir -p /config \
+    && (grep -q '/dev/accel/accel\*' /app/docker/aio-entrypoint.sh \
+        || sed -i 's|/dev/kfd;|/dev/kfd /dev/accel/accel*;|' /app/docker/aio-entrypoint.sh)
+
+ENV KEYSTONE_CONFIG=/config/config.yaml \
     KEYSTONE_EMBEDDINGS_THREADS=2
 
 COPY run.py /app/ha-run.py

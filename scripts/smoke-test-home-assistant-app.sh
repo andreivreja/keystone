@@ -35,6 +35,7 @@ for feature in ("stt", "lpr", "enhance", "faces", "aiport"):
 ' <"$manifest"
 
 volume=$(docker volume create)
+config_volume=$(docker volume create)
 api_volume=$(docker volume create)
 app=
 supervisor=
@@ -51,7 +52,7 @@ cleanup() {
   fi
   if [[ -n "$supervisor" ]]; then docker rm -f "$supervisor" >/dev/null || true; fi
   docker network rm "$network" >/dev/null || true
-  docker volume rm "$volume" "$api_volume" >/dev/null
+  docker volume rm "$volume" "$config_volume" "$api_volume" >/dev/null
 }
 trap cleanup EXIT
 
@@ -87,14 +88,15 @@ for ((attempt = 0; attempt < 50; attempt++)); do
 done
 
 data_mount="type=volume,source=$volume,target=/data"
+config_mount="type=volume,source=$config_volume,target=/config"
 edit_data() {
-  docker run --rm -i --network none --mount "$data_mount" -e "SMOKE_OPTIONS=$1" \
+  docker run --rm -i --network none --mount "$data_mount" --mount "$config_mount" -e "SMOKE_OPTIONS=$1" \
     --entrypoint bash "$image" -se
 }
 
 start() {
   app=$(docker run -d --network "$network" --ip 172.30.32.1 --mount "$data_mount" \
-    --mount "$api_mount" -e SUPERVISOR_SOCKET=/run/supervisor/api/supervisor.sock \
+    --mount "$config_mount" --mount "$api_mount" -e SUPERVISOR_SOCKET=/run/supervisor/api/supervisor.sock \
     --cap-drop AUDIT_WRITE --cap-drop MKNOD --cap-drop NET_RAW --cap-drop SETFCAP \
     -e KEYSTONE_EMBEDDINGS_BACKEND=ollama "$image")
   for ((attempt = 0; attempt < 45; attempt++)); do
@@ -154,7 +156,7 @@ stop
 options=$(jq -c '. + {vision_base_url: "http://192.0.2.20:11434", vision_model: "test-model"}' <<<"$options")
 edit_data "$options" <<'BASH'
 printf '%s\n' "$SMOKE_OPTIONS" >/data/options.json
-printf '\n# Retained local setting\n' >>/data/config.yaml
+printf '\n# Retained local setting\n' >>/config/config.yaml
 setpriv --reuid=keystone --regid=keystone --init-groups -- python3 - <<'PY'
 import json
 from pathlib import Path
@@ -171,6 +173,6 @@ jq -e --arg mac "$identity" '
   and .vision.baseUrl == "http://192.0.2.20:11434" and .vision.model == "test-model"
 ' <<<"$status" >/dev/null
 test "$(docker exec "$app" sha256sum /data/state/device.crt)" = "$certificate"
-docker exec "$app" grep -Fxq '# Retained local setting' /data/config.yaml
+docker exec "$app" grep -Fxq '# Retained local setting' /config/config.yaml
 test "$(psql -c 'SELECT embedding::text FROM smoke_vectors')" = '[1,2,3]'
 stop

@@ -8,8 +8,13 @@ arch:
   - aarch64
 host_network: true
 # Supervisor mounts the host's /dev in every app but blocks GPU nodes unless
-# the app requests them. This allows /dev/dri for OpenVINO and VA-API.
+# the app requests them. This allows /dev/dri for OpenVINO and VA-API, and
+# /dev/accel/accel0 for Intel NPU inference.
 video: true
+devices:
+  - /dev/accel/accel0
+map:
+  - addon_config:rw
 ingress: true
 ingress_port: 0
 panel_icon: mdi:cctv
@@ -18,6 +23,7 @@ init: false
 timeout: 60
 backup: cold
 options:
+  openvino_device: AUTO:NPU,GPU,CPU
   vision_provider: ollama
   speech_to_text: true
   license_plate_recognition: true
@@ -26,6 +32,7 @@ options:
   ai_port: true
 schema:
   controller_ip: str
+  openvino_device: list(AUTO:NPU,GPU,CPU|NPU|GPU|AUTO:GPU,CPU|CPU)
   vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
   vision_base_url: url?
   vision_model: str?
