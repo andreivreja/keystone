@@ -4,7 +4,7 @@
 
 - Home Assistant OS on 64-bit x86 (`amd64`) or ARM (`aarch64`), and UniFi Protect 7.3 or later.
 - Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
-- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. On a smaller host, disable features you do not use. Keystone uses `int8` search models to reduce memory use. The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
+- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. The default `balanced` memory profile uses `int8` search models to reduce memory use. On a smaller host, choose `lite` and turn off any [features you do not use](#feature-switches). The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
 - The host needs internet access to download the container image and fetch models as features initialize or are used. Speech-to-Text, face recognition, Enhance Face, plate recognition and AI Port detections add model downloads on top of the search models. Keystone includes PostgreSQL with pgvector.
 
 ## Install and adopt
@@ -23,12 +23,16 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 | Option | What to enter |
 | --- | --- |
 | `controller_ip` | Required. Enter Protect's IPv4 address, for example `192.0.2.10`. |
+| `memory_profile` | `balanced` (default) uses `int8` search models. `full` uses full-precision search models, which need about 1.5 GB more RAM; consider it on x86 hosts with spare memory. `lite` uses a smaller AI Port detector and lower analysis resolution to reduce memory and CPU use, with a possible drop in detection accuracy. It also unloads the search text model after five idle minutes. |
+| `embeddings_model` | `openai-vit-l-14` (default) keeps existing Keystone search vectors compatible. Choose `laion-vit-l-14` for a Built-in AI Controller. It uses `fp32` with every memory profile. Switching models changes which vectors match new queries. See [Find Anything with a Built-in AI Controller](https://github.com/seeARMS/keystone#find-anything-with-a-built-in-ai-controller). |
 | `vision_provider` | Defaults to `ollama`. Other choices are `openai-compatible`, `openai`, `anthropic`, and `disabled`. |
 | `vision_base_url` | Required for Ollama or a compatible server when using descriptions. For Ollama, use its server URL, for example `http://192.0.2.20:11434`. For an OpenAI-compatible server, use its API base, for example `http://192.0.2.20:1234/v1`. Hosted OpenAI and Anthropic use their public endpoints when this is blank. |
 | `vision_model` | A vision-capable model served by the endpoint. Ollama defaults to `qwen3.5:9b`. Enter the exact model ID for other providers when enabling descriptions. |
 | `vision_api_key` | Required for OpenAI and Anthropic. For an authenticated local endpoint, choose `openai-compatible` and enter its bearer token. |
 
 Run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or turn on the **AI Summary** icon under **Selected Only**). Open an event and click the **NeXT AI Summary** icon in the player toolbar to view saved descriptions. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
+
+In standalone Keystone installations, `vision.caption_object_types` in `config.yaml` limits automatic descriptions by detected object type. `vision.allowed_cameras` controls which cameras generate automatic descriptions and on-demand AI Summaries. See [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
 
 ### Feature switches
 
@@ -65,9 +69,11 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
 | Home Assistant Ingress → Keystone | A free TCP port in `62000–65500` that Supervisor assigns, on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |
 
+UniFi Protect always connects to the AI Key on `8080/TCP` and to the AI Port on `443/TCP`, so Keystone can't move them, and Home Assistant's port mapping doesn't apply to apps that share the host's network. If another app uses `8080/TCP`, move that app instead: open it in **Settings** → **Apps**, change the host port for `8080/tcp` in its **Network** section (for example to `8081`), restart it, then start Keystone. If that app also shares the host's network and can't change its port, run Keystone on a dedicated LAN IP.
+
 Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on Supervisor's internal `172.30.32.1` address, on the port Supervisor assigned, and only answers Home Assistant's Ingress proxy. If Keystone can't read that port from Supervisor, it logs `Dashboard off` and keeps running without the dashboard.
 
-- **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or a reverse proxy on `8080/TCP` can prevent startup.
+- **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or another app on `8080/TCP` can prevent startup. Move the other app's port as described above; changing Keystone's ports breaks adoption.
 - **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.
 - **Protect adopts Keystone but Find Anything returns no results:** Check the app log for model download or search connection errors. Confirm the console can reach `5432/TCP`, Basic Understanding (Basic Object Recognition) is enabled, and the camera has generated a new smart detection since adoption.
 

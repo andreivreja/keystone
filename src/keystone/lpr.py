@@ -595,10 +595,15 @@ class LicensePlateRecognizer:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
         )
-        # Re-verify immediately before load so a file swapped after the check is never trusted.
-        digest = _sha256_file(path)
-        if digest != spec.sha256:
-            raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
+
+        def verify() -> None:
+            digest = _sha256_file(path)
+            if digest != spec.sha256:
+                raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
+
+        # Re-verify immediately before every load, including a GPU rebuild after a fallback,
+        # so a file swapped after the check is never trusted.
+        verify()
         threads = max(1, int(self.config.threads))
         if self._session_factory is not None:
             return self._session_factory(path, threads)
@@ -611,6 +616,7 @@ class LicensePlateRecognizer:
             allow_migraphx=allow_migraphx,
             allow_coreml=allow_coreml,
             label=label,
+            verify=verify,
         )
         return sess
 
@@ -931,7 +937,7 @@ _PROTECT_COLORS = {
     "yellow": "yellow", "gold": "yellow", "orange": "orange", "brown": "brown", "beige": "brown",
     "tan": "brown", "purple": "purple", "pink": "pink",
 }  # fmt: skip
-_PROTECT_VEHICLE_TYPES = {
+PROTECT_VEHICLE_TYPES = {
     "car": "car", "sedan": "car", "suv": "car", "coupe": "car", "hatchback": "car",
     "wagon": "car", "convertible": "car", "crossover": "car", "truck": "truck",
     "pickup": "truck", "pickup truck": "truck", "van": "van", "minivan": "van",
@@ -948,8 +954,8 @@ def vehicle_attrs_from_vlm(attributes: dict[str, Any] | None) -> dict[str, Any]:
     if color in _PROTECT_COLORS:
         out["color"] = {"val": _PROTECT_COLORS[color], "confidence": 75}
     vtype = str(attributes.get("vehicle_type") or "").strip().lower()
-    if vtype in _PROTECT_VEHICLE_TYPES:
-        out["vehicleType"] = {"val": _PROTECT_VEHICLE_TYPES[vtype], "confidence": 75}
+    if vtype in PROTECT_VEHICLE_TYPES:
+        out["vehicleType"] = {"val": PROTECT_VEHICLE_TYPES[vtype], "confidence": 75}
     return out
 
 

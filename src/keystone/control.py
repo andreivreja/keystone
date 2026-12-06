@@ -1117,11 +1117,11 @@ class ControlService:
             LOG.exception("Post-reset cleanup failed")
 
     def _collect_system_metrics(self) -> dict[str, Any]:
-        """Return lightweight host/container metrics for Protect's systemMetrics poll."""
-        mem_pct = 0.0
+        """Return host/container metrics as fractions in [0, 1], as Protect expects."""
+        memory_fraction = 0.0
         try:
             if sys.platform == "darwin":
-                mem_pct = memory_percent()
+                memory_fraction = memory_percent() / 100.0
             else:
                 meminfo: dict[str, int] = {}
                 for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -1131,22 +1131,22 @@ class ControlService:
                 total = meminfo.get("MemTotal", 0)
                 avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
                 if total > 0:
-                    mem_pct = round(100.0 * (total - avail) / total, 1)
+                    memory_fraction = (total - avail) / total
         except OSError:
             pass
 
-        cpu_pct = 0.0
+        cpu_fraction = 0.0
         try:
             load1 = os.getloadavg()[0]
             cpus = os.cpu_count() or 1
-            cpu_pct = round(min(100.0, (load1 / cpus) * 100.0), 1)
+            cpu_fraction = load1 / cpus
         except OSError:
             pass
 
         return {
             "systemMetrics": [
-                {"name": "CPU", "value": cpu_pct},
-                {"name": "Memory", "value": mem_pct},
+                {"name": "CPU", "value": round(min(1.0, max(0.0, cpu_fraction)), 4)},
+                {"name": "Memory", "value": round(min(1.0, max(0.0, memory_fraction)), 4)},
                 {"name": "GPU", "value": 0.0},
                 {"name": "PsqlUsage", "value": 0.0},
             ]
@@ -1231,13 +1231,10 @@ class ControlService:
                     proc.kill()
                 await proc.wait()
 
-    async def _sync_postgres_password(self, new_password: str) -> None:
-        """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
-        escaped = new_password.replace("'", "''")
-        sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
-        cmd, env = self._build_psql_command(
-            self.config.device.postgres_admin_url, self.config.device.psql_path
-        )
+    async def _run_psql_password_sql(
+        self, cmd: list[str], env: dict[str, str] | None, sql: str
+    ) -> tuple[int, str]:
+        """Run one password-sync statement through psql and return its exit code and stderr."""
         proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1257,8 +1254,41 @@ class ControlService:
                 await self._terminate_process(proc)
             LOG.error("PostgreSQL password sync failed (%s)", type(exc).__name__)
             raise CommandError(1, f"PostgreSQL password sync failed ({type(exc).__name__})") from exc
-        if proc.returncode != 0:
-            err = stderr.decode("utf-8", errors="replace").strip()[:160]
-            LOG.error("PostgreSQL password sync exited %d: %s", proc.returncode, err)
-            raise CommandError(1, f"PostgreSQL password sync exited {proc.returncode}")
+        return proc.returncode or 0, stderr.decode("utf-8", errors="replace").strip()
+
+    async def _sync_postgres_password(self, new_password: str) -> None:
+        """Sync rotated Protect device password to PostgreSQL unifi-protect role.
+
+        Enter ``unifi-protect`` first and change its own password, which requires only
+        membership with SET (no CREATEROLE or ADMIN option). Existing installs created
+        before that migration still hold ADMIN with SET disabled, so fall back to the
+        direct ALTER ROLE when PostgreSQL denies SET ROLE (SQLSTATE 42501).
+        """
+        escaped = new_password.replace("'", "''")
+        direct_sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
+        set_role_sql = (
+            "\\set VERBOSITY verbose\n"
+            'SET ROLE "unifi-protect";\n'
+            f"{direct_sql}"
+            "RESET ROLE;\n"
+        )
+        cmd, env = self._build_psql_command(
+            self.config.device.postgres_admin_url, self.config.device.psql_path
+        )
+
+        def redact(text: str) -> str:
+            if not new_password:
+                return text
+            return text.replace(escaped, "<redacted>").replace(new_password, "<redacted>")
+
+        returncode, err = await self._run_psql_password_sql(cmd, env, set_role_sql)
+        if returncode != 0 and "42501" in err:
+            LOG.warning(
+                "PostgreSQL password sync via SET ROLE denied (%s); retrying with direct ALTER ROLE",
+                redact(err.splitlines()[0])[:160],
+            )
+            returncode, err = await self._run_psql_password_sql(cmd, env, direct_sql)
+        if returncode != 0:
+            LOG.error("PostgreSQL password sync exited %d: %s", returncode, redact(err)[:160])
+            raise CommandError(1, f"PostgreSQL password sync exited {returncode}")
         LOG.info("Synced rotated password to PostgreSQL role unifi-protect")

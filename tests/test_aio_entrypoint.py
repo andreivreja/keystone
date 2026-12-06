@@ -104,7 +104,7 @@ def test_unraid_template_variables():
     assert aiport.text == "false"
 
     for target, default in {
-        "PROVIDER": "|auto|openvino|migraphx|cpu",
+        "PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
         "OPENVINO_DEVICE": "",
         "FFMPEG_HWACCEL": "|auto|vaapi|none",
     }.items():
@@ -339,7 +339,9 @@ def test_aio_external_postgres_starts_forwarder_without_local_cluster(
     args = config_path.with_name("argv.log").read_text()
     dsn = f"postgresql://{user}@{server}/postgres?sslmode=require"
     assert config_path.with_name("admin-url.log").read_text() == dsn
-    assert f"psql {dsn} -X -w " in args
+    state_dir = config_path.with_name("state")
+    setup = f"install -d -m 0700 -o keystone -g keystone {state_dir}"
+    assert args.index(setup) < args.index(f"psql {dsn} -X -w ")
     assert "--reuid=keystone --regid=keystone --init-groups -- python3 -I -m keystone.pg_forward" in args
     assert config_path.with_name("forwarder.log").read_text().strip() == forward_target
     assert "--reuid=postgres" not in args
@@ -468,7 +470,11 @@ def test_postgres_setup_sql_is_shared_and_safe_to_rerun():
     sql = POSTGRES_SETUP.read_text()
     statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
     assert "PASSWORD" not in statements.upper()
-    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;' in statements
+    assert 'RAISE EXCEPTION \'Role "unifi-protect" has incompatible privileges\';' in statements
+    assert "ALTER ROLE keystone NOCREATEROLE;" in statements
+    assert "CREATEROLE" not in statements.upper().replace("NOCREATEROLE", "").replace("ROLCREATEROLE", "")
+    assert 'REVOKE "unifi-protect" FROM keystone GRANTED BY %I CASCADE' in statements
+    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;' in statements
     assert statements.count("WHERE NOT EXISTS") == 3  # Two roles and the database
     assert statements.count("CREATE EXTENSION IF NOT EXISTS") == 3
     assert "COPY docker/init-protect-db.sql " in (ROOT / "docker/Dockerfile.aio").read_text()

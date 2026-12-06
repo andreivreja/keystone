@@ -35,8 +35,7 @@ RUN mkdir -p /config \
     && (grep -q '/dev/accel/accel\*' /app/docker/aio-entrypoint.sh \
         || sed -i 's|/dev/kfd;|/dev/kfd /dev/accel/accel*;|' /app/docker/aio-entrypoint.sh)
 
-ENV KEYSTONE_CONFIG=/config/config.yaml \
-    KEYSTONE_EMBEDDINGS_THREADS=2
+ENV KEYSTONE_CONFIG=/config/config.yaml
 
 COPY run.py /app/ha-run.py
 ENTRYPOINT ["python3", "/app/ha-run.py"]

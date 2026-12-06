@@ -74,6 +74,14 @@ aiport:
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
+  animal_clip_verify: false
+  animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
+  animal_clip_timeout_seconds: 2    # Maximum wait for this frame; busy cameras pass their candidates through
+  animal_clip_cache_seconds: 8      # Reuse a decision for a nearly identical box on this camera; 0 disables reuse
+  # Each list replaces the corresponding built-in prompts, for example on a wildlife camera:
+  # animal_clip_positive_prompts: ["a photo of a bird", "a photo of a deer", "a photo of a fox"]
+  # animal_clip_negative_prompts: ["a photo of leaves", "a photo of a branch", "a photo of a person"]
   # Native Protect Package Detection ("package" + "packageMaincam") via Apache-2.0 D-FINE Small
   # Objects365 ONNX (~11 MB int8) + optional zero-shot CLIP verification. Lazy: nothing downloads
   # or loads until Protect enables Package Detection for at least one paired camera.
@@ -111,8 +119,11 @@ vision:
   max_image_side: 960
   max_frames: 3
   frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
-  max_concurrency: 1
+  max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
+  # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
+  # allowed_cameras: [cam_driveway_gate, cam_front_door]  # Limit captions and on-demand AI Summaries. Empty allows all cameras.
+  # KEYSTONE_VISION_ALLOWED_CAMERAS accepts comma-separated camera IDs.
   cross_camera_context_seconds: 90  # Share cross-camera sightings within this window (0 disables)
   cross_camera_min_similarity: 0.62 # Strong CLIP cosine similarity match across cameras
   cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)
@@ -162,11 +173,13 @@ acceleration:
 embeddings:
   enabled: true
   backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
-  auto_download: true               # Downloads Xenova/clip-vit-large-patch14 ONNX weights once
-  quantization: fp32                # fp32 | int8 (recommended for 2-4 GiB hosts, ~1.2 GB less RAM) | fp16 (GPU EPs only)
-  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, default fp32 CLIP
+  model: openai-vit-l-14            # Use laion-vit-l-14 for Built-in AI Controller compatibility
+  auto_download: true               # Downloads the selected profile's ONNX weights once
+  quantization: fp32                # Required for LAION. OpenAI also supports int8 (low RAM) and fp16 (GPU).
+  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, OpenAI fp32 only
   # coreai_python: /path/to/venv/bin/python             # Optional for Homebrew, installed with coreai-core
   lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
+  # Find Anything uses lexical tag matching while an uncached semantic tag index builds in the background.
   text_model_idle_unload_seconds: 0 # >0 frees the idle text encoder again (reloads in <1s on next query)
   threads: 4
   # Retroactive processing (Protect 7.3.74+): opt-in backfill of Find Anything embeddings for
@@ -177,16 +190,16 @@ embeddings:
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 
-# Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.
+# Optional local face recognition. Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
-# NOTE: InsightFace model weights are downloaded at runtime and licensed for non-commercial research only.
+# The default InsightFace weights are licensed for non-commercial research. YuNet is MIT and SFace is Apache-2.0.
 faces:
   enabled: false
   # gallery_dir: /state/faces       # Defaults to <state_dir>/faces
   # model_dir: /state/models/face   # Defaults to <state_dir>/models/face
   auto_download: true
-  detector: scrfd_2.5g              # scrfd_2.5g | scrfd_500m
-  recognizer: w600k_r50             # w600k_r50 (accurate) | w600k_mbf (lightweight)
+  detector: scrfd_2.5g              # scrfd_2.5g | scrfd_500m | yunet (640 px)
+  recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
   threads: 2
   min_det_score: 0.6
   min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
@@ -217,13 +230,14 @@ enhance:
   idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
 
 # Native Protect Speech-to-Text (event transcripts; Protect featureFlags "supportTts" & "supportStt").
-# Off by default. The onnx backend runs OpenAI Whisper locally on CPU with the existing
+# Off by default. The onnx backend runs OpenAI Whisper locally with the existing
 # onnxruntime/numpy/tokenizers deps; weights are pinned + SHA-256 verified on first use.
 stt:
   enabled: false
   backend: onnx                     # onnx (local Whisper) | openai (POST /v1/audio/transcriptions)
   model: whisper-base               # onnx: whisper-tiny | whisper-base | whisper-small
   quantization: int8                # onnx: int8 (base ~77 MB, ~0.3 GiB RAM) | fp32
+  cuda_encoder: false               # Opt in with fp32 and acceleration.provider: cuda
   # model_dir: /state/models/whisper-base   # Defaults to <state_dir>/models/<model>
   auto_download: true
   language: ""                      # "" = auto-detect, or an ISO code such as "en"

@@ -161,6 +161,8 @@ class _FakeOrt:
         class _Input:
             def __init__(self, name: str) -> None:
                 self.name = name
+                self.shape = ["batch", "sequence"] if name != "pixel_values" else ["batch", 3, 224, 224]
+                self.type = "tensor(float)" if name == "pixel_values" else "tensor(int64)"
 
         class InferenceSession:
             def __init__(self, path: str, opts=None, providers=None) -> None:
@@ -178,6 +180,9 @@ class _FakeOrt:
                 return [_Input("input_ids"), _Input("attention_mask")] if self.is_text else [
                     _Input("pixel_values")
                 ]
+
+            def get_outputs(self):
+                return [types.SimpleNamespace(name="text_embeds" if self.is_text else "image_embeds")]
 
             def run(self, outputs, inputs):
                 if self.is_text:
@@ -434,7 +439,7 @@ def test_snapshot_output_keeps_detector_output_last_for_camera_clock():
         snapshot_max_width=1920,
         snapshot_fd=7,
     )
-    jpeg = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    jpeg = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
     assert args[args.index("-i") :] == [
         "-i", "rtsp://192.0.2.10/s1",
         "-filter_complex", analyzer_video_filter(1.0, 960, snapshot_max_width=1920),
