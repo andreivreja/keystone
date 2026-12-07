@@ -24,6 +24,8 @@ from keystone.vlm import (
     DEFAULT_SYSTEM_PROMPT,
     NAME_RULES,
     VisionClient,
+    _openai_chat_urls,
+    build_vehicles_line,
     make_frame_strip,
     normalize_frame_layout,
     parse_vision_output,
@@ -202,6 +204,7 @@ def test_compact_prompt_rules_and_schema_compatibility():
     # Preserves NAME_RULES verbatim and core accuracy/motion rules
     assert NAME_RULES.strip() in DEFAULT_SYSTEM_PROMPT
     assert NAME_RULES.strip() in _SUMMARY_SYSTEM_PROMPT
+    assert all("Alex" not in prompt for prompt in (NAME_RULES, DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT))
     assert "chronological frames" in DEFAULT_SYSTEM_PROMPT
     assert "Model Y" not in DEFAULT_SYSTEM_PROMPT
     assert "compact single-line JSON" in DEFAULT_SYSTEM_PROMPT
@@ -490,6 +493,57 @@ async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply
         yield server
 
 
+@pytest.mark.parametrize(
+    ("vehicles", "expected"),
+    [
+        (None, ""),
+        ([], ""),
+        (["  ", "\t"], ""),
+        (
+            ["  White   pickup ", " \t ", "Delivery\nvan"],
+            "Known vehicles: White pickup; Delivery van. Use the label naturally for that vehicle only; "
+            "do not name any person unless listed under 'Known people'.",
+        ),
+    ],
+)
+def test_build_vehicles_line(vehicles, expected):
+    assert build_vehicles_line(vehicles) == expected
+
+
+@pytest.mark.parametrize("vision_server", ["ollama"], indirect=True)
+@pytest.mark.parametrize("summary_only", [False, True], ids=["caption", "summary"])
+@pytest.mark.parametrize("people", [None, ["Maya (identified by face recognition)"]], ids=["vehicle-only", "mixed"])
+async def test_vision_keeps_vehicle_labels_separate_from_people(vision_server, summary_only, people):
+    client, _, payloads = vision_server
+    await client.describe(
+        [_jpeg((32, 32), (0, 0, 0))],
+        summary_only=summary_only,
+        people=people,
+        vehicles=["White pickup (vehicle identified by license plate ABC123)"],
+        focus_objects=["person"],
+        hint="Loading bay",
+    )
+
+    lines = payloads[0]["messages"][1]["content"].splitlines()
+    vehicle_line = (
+        "Known vehicles: White pickup (vehicle identified by license plate ABC123). "
+        "Use the label naturally for that vehicle only; do not name any person unless listed under 'Known people'."
+    )
+    assert [line for line in lines if line.startswith("Known vehicles:")] == [vehicle_line]
+    vehicle_index = lines.index(vehicle_line)
+    assert vehicle_index < lines.index("Context: Loading bay")
+    assert lines[vehicle_index + 1].startswith("Check the frames for a possible person")
+    people_lines = [line for line in lines if line.startswith("Known people:")]
+    if people:
+        assert people_lines == [
+            "Known people: Maya (identified by face recognition). Use the name naturally as the subject "
+            "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+        ]
+        assert lines[vehicle_index - 1] == people_lines[0]
+    else:
+        assert people_lines == []
+
+
 @pytest.mark.parametrize("provider", ["ollama", "openai", "openai-compatible", "anthropic"])
 async def test_vision_allowed_cameras_applies_before_image_preparation_and_request(provider):
     from keystone.vlm import CameraNotAllowedError
@@ -549,6 +603,94 @@ async def test_description_language_prompts(
         assert "in French" in instruction and "lowercase English" in instruction
     else:
         assert instruction == ""
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://api.openai.com", "https://api.openai.com/v1/chat/completions"),
+        ("http://192.0.2.10:1234/", "http://192.0.2.10:1234/v1/chat/completions"),
+        ("https://example.org/v1", "https://example.org/v1/chat/completions"),
+        ("https://example.org/v1/", "https://example.org/v1/chat/completions"),
+        ("https://example.org/v2", "https://example.org/v2/chat/completions"),
+        ("https://example.org/v4/", "https://example.org/v4/chat/completions"),
+        ("https://example.org/api/openai", "https://example.org/api/openai/chat/completions"),
+        ("https://example.org/proxy/v1", "https://example.org/proxy/v1/chat/completions"),
+        ("https://example.org/chat/completions", "https://example.org/chat/completions"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://example.org/api/openai/?api-version=2#fragment",
+            "https://example.org/api/openai/chat/completions?api-version=2",
+        ),
+        (
+            "https://example.org/api/openai/chat/completions/?api-version=2",
+            "https://example.org/api/openai/chat/completions?api-version=2",
+        ),
+    ],
+)
+def test_openai_chat_url(base_url: str, expected: str):
+    url, _ = _openai_chat_urls(base_url)
+    assert url == expected
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
+@pytest.mark.parametrize("summary_only", [False, True])
+async def test_openai_describe_uses_custom_api_path(provider, summary_only):
+    _, _, _, reply = _SERVERS["openai"]
+    async with _vision_server(
+        provider, "/v1beta/openai/chat/completions", "/v1beta/openai/", reply
+    ) as (client, _, payloads):
+        result = await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+
+    assert result.description == "Dog crosses the driveway."
+    assert len(payloads) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "legacy_status"), [(404, 200), (404, 404), (429, 200), (500, 200)]
+)
+async def test_openai_legacy_proxy_path_fallback(status, legacy_status):
+    primary = "/proxy/chat/completions"
+    legacy = "/proxy/v1/chat/completions"
+    requests: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        requests.append(request.path_qs)
+        response_status = status if request.path == primary else legacy_status
+        if response_status == 200:
+            return web.json_response(_SERVERS["openai"][-1])
+        return web.Response(status=response_status, text=request.path)
+
+    app = web.Application()
+    app.router.add_post(primary, handler)
+    app.router.add_post(legacy, handler)
+    async with TestServer(app) as server:
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=str(server.make_url("/proxy?api-version=2")),
+            )
+        )
+        images = [_jpeg((32, 32), (0, 0, 0))]
+        try:
+            if status == 404 and legacy_status == 200:
+                assert (await client.describe(images)).description == "Dog crosses the driveway."
+                await client.describe(images, summary_only=True)
+                expected_paths = [primary, legacy, legacy]
+            else:
+                with pytest.raises(RuntimeError, match=f"HTTP {status}: {primary}"):
+                    await client.describe(images)
+                expected_paths = [primary, legacy] if status == 404 else [primary]
+            assert requests == [f"{path}?api-version=2" for path in expected_paths]
+        finally:
+            await client.close()
 
 
 @pytest.mark.parametrize("frame_count", [1, 3])

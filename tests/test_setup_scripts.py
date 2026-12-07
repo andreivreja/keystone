@@ -5,11 +5,13 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import venv as python_venv
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from keystone.config import load_config
 from keystone.vlm import VisionClient
@@ -211,6 +213,67 @@ def test_compose_setup_rejects_invalid_vision_inputs(setup_compose, tmp_path, mo
     with pytest.raises(SystemExit, match=r"Enter 1-5"):
         setup_compose.main()
     assert not (tmp_path / "config.yaml").exists()
+
+
+def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypatch, capsys):
+    fetched: list[str] = []
+    monkeypatch.setattr(
+        setup_compose, "fetch_repo_file", lambda rel: fetched.append(rel) or (REPO / rel).read_text(encoding="utf-8")
+    )
+    monkeypatch.setattr(setup_compose, "docker_compose_cmd", lambda environ: "sudo docker compose")
+    monkeypatch.setattr(setup_compose, "render_device_gid", lambda: 109)  # a host with an Intel render node
+    monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "2B", "", "", "", "", "", ""]))
+    setup_compose.main()
+    config = load_config(tmp_path / "config.yaml")
+    assert (config.vision.provider, config.vision.model) == ("openvino", "qwen3-vl-2b")
+    # Standalone setup fetches the Intel override, and the start step uses the chosen compose command.
+    assert fetched == ["docker-compose.intel.yml"]
+    assert (tmp_path / "docker-compose.intel.yml").read_text(encoding="utf-8") == (
+        REPO / "docker-compose.intel.yml"
+    ).read_text(encoding="utf-8")
+    start = "sudo docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d"
+    assert f"Start Keystone: {start}" in capsys.readouterr().out
+
+    setup_compose.main()  # rerun with the config kept: same start command, nothing fetched again
+    assert f"Run {start} to start Keystone." in capsys.readouterr().out
+    assert fetched == ["docker-compose.intel.yml"]
+    (tmp_path / "docker-compose.intel.yml").unlink()
+
+    # A kept provider counts in any case (Config lowercases it), and the command names the compose file present.
+    config_text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert "provider: openvino" in config_text
+    (tmp_path / "config.yaml").write_text(config_text.replace("provider: openvino", "provider: OpenVINO"), encoding="utf-8")
+    (tmp_path / "docker-compose.yml").rename(tmp_path / "compose.yaml")
+    setup_compose.main()
+    out = capsys.readouterr().out
+    assert "Run sudo docker compose -f compose.yaml -f docker-compose.intel.yml up -d to start Keystone." in out
+    assert fetched == ["docker-compose.intel.yml"] * 2
+    assert not (tmp_path / "docker-compose.yml").exists()
+    (tmp_path / "compose.yaml").rename(tmp_path / "docker-compose.yml")
+    (tmp_path / "docker-compose.intel.yml").unlink()
+
+    # Without a render node, Docker would refuse the Intel override's /dev/dri: use the -intel image alone.
+    monkeypatch.setattr(setup_compose, "render_device_gid", lambda: None)
+    setup_compose.main()
+    out = capsys.readouterr().out
+    assert "Run sudo docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml up -d to start" in out
+    assert fetched[-1] == "docker-compose.openvino-cpu.yml" and not (tmp_path / "docker-compose.intel.yml").exists()
+    cpu_override = (tmp_path / "docker-compose.openvino-cpu.yml").read_text(encoding="utf-8")
+    assert "/dev/dri:" not in cpu_override and "keystone:${KEYSTONE_IMAGE_TAG:-latest}-intel" in cpu_override
+    (tmp_path / "docker-compose.openvino-cpu.yml").unlink()
+
+    (tmp_path / "config.yaml").unlink()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "openvino")
+        setup_compose.main()
+    assert load_config(tmp_path / "config.yaml").vision.model == "qwen3-vl-4b"
+
+    (tmp_path / "config.yaml").unlink()
+    (tmp_path / ".env").unlink()
+    monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "70b"]))
+    with pytest.raises(SystemExit, match="2b, 4b or 8b"):
+        setup_compose.main()
 
 
 def test_compose_rerun_preserves_existing_files(setup_compose, tmp_path):
@@ -439,14 +502,77 @@ keystone_intel_render_node "$1" "$2"
     assert result.stdout.strip() == (str(dri / "renderD129") if found else "")
 
 
+def _resolve_accel(script: str, *, platform: str, mode: str) -> subprocess.CompletedProcess[str]:
+    """Run install.sh's accel selection with ``uname -sm`` faked; stdout is the chosen accel_mode."""
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { printf '%s\n' "$PLATFORM"; }
+''' + script + r'''
+printf '%s\n' "$accel_mode"
+'''],
+        env={**os.environ, "PLATFORM": platform, "KEYSTONE_ACCEL": mode},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("platform", "mode", "expected"), [
+        ("Linux aarch64", "cuda", "cuda"),
+        ("Linux x86_64", "auto", "intel"),
+        ("Darwin arm64", "auto", "cpu"),
+        ("Darwin arm64", "cuda", ""),
+    ],
+)
+def test_native_accel_selection_by_platform(platform, mode, expected):
+    result = _resolve_accel(
+        'keystone_intel_render_node() { [ "$PLATFORM" = "Linux x86_64" ] && echo /dev/dri/renderD128; }\n'
+        "keystone_resolve_accel 0 false false",
+        platform=platform, mode=mode,
+    )
+    assert result.returncode == (0 if expected else 1)
+    assert result.stdout.strip() == expected
+    if not expected:
+        assert "CUDA installation requires Linux" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "error"), [
+        ("", "intel", ""),
+        ("auto", "intel", ""),
+        ("openvino", "intel", ""),
+        ("cpu", "", "vision.provider openvino needs the OpenVINO packages, which KEYSTONE_ACCEL=cpu would remove"),
+        ("cuda", "", "vision.provider openvino needs the OpenVINO packages, which KEYSTONE_ACCEL=cuda would remove"),
+        ("rocm", "", "Invalid KEYSTONE_ACCEL: 'rocm'"),
+    ],
+)
+def test_native_accel_for_the_builtin_caption_model(mode, expected, error):
+    result = _resolve_accel(
+        "keystone_intel_render_node() { return 1; }\nvision_provider=openvino\nkeystone_resolve_accel 0 false true",
+        platform="Linux x86_64", mode=mode,
+    )
+    assert result.returncode == (0 if expected else 1)
+    assert result.stdout.strip() == expected
+    assert error in result.stderr
+
+
 @pytest.mark.parametrize(
     ("mode", "preinstalled", "expected"), [
-        ("", False, "cpu"),
-        ("intel", False, "intel"),
-        ("openvino", False, "intel"),
-        ("", True, "intel"),
-        ("auto", True, "intel"),
-        ("cpu", True, "cpu"),
+        ("", "", "cpu"),
+        ("auto", "", "cpu"),
+        ("intel", "", "intel"),
+        ("openvino", "", "intel"),
+        ("", "onnxruntime-openvino", "intel"),
+        ("auto", "onnxruntime-openvino", "intel"),
+        ("cpu", "onnxruntime-openvino", "cpu"),
+        ("cuda", "", "cuda"),
+        ("", "onnxruntime-gpu", "cuda"),
+        ("auto", "onnxruntime-gpu onnxruntime", "cuda"),
+        ("cuda", "onnxruntime-openvino", "cuda"),
+        ("cpu", "onnxruntime-gpu onnxruntime", "cpu"),
+        ("intel", "onnxruntime-gpu", "intel"),
+        ("", "onnxruntime-gpu onnxruntime-openvino", "intel"),
     ],
 )
 def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, preinstalled, expected):
@@ -455,11 +581,38 @@ def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, p
     _, start, tail = installer.partition(marker)
     body, end, _ = tail.partition("\n# Read settings back through Keystone's own loader")
     assert start and end
-    venv = _make_fake_venv(tmp_path)
+    cuda_lib_dirs = []
+    if expected == "cuda":
+        venv = tmp_path / "venv"
+        python_venv.EnvBuilder().create(venv)
+        site_packages = Path(subprocess.check_output(
+            [venv / "bin/python", "-I", "-c", 'import sysconfig; print(sysconfig.get_path("purelib"))'],
+            text=True,
+        ).strip())
+        if preinstalled != "onnxruntime-gpu":  # Also cover system-wide CUDA libraries.
+            for package in ("cu13", "cudnn"):
+                lib_dir = site_packages / "nvidia" / package / "lib"
+                lib_dir.mkdir(parents=True)
+                cuda_lib_dirs.append(str(lib_dir))
+        if "onnxruntime-gpu" in preinstalled:
+            metadata_dir = site_packages / "onnxruntime_gpu-1.26.0.dist-info"
+            metadata_dir.mkdir()
+            (metadata_dir / "METADATA").write_text(
+                "Name: onnxruntime-gpu\nVersion: 1.26.0\n", encoding="utf-8",
+            )
+    else:
+        venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
     pip.write_text(
         '#!/bin/sh\n'
-        'if [ "$1" = show ]; then test "$PREINSTALLED" = true; exit $?; fi\n'
+        'if [ "$1" = show ]; then\n'
+        '  shift\n'
+        '  for pkg do\n'
+        '    case " $PREINSTALLED " in *" $pkg "*) exit 0;; esac\n'
+        '  done\n'
+        '  exit 1\n'
+        'fi\n'
+        'if [ "$1" = wheel ]; then touch "$5/keystone-test.whl"; fi\n'
         'printf "pip %s\\n" "$*" >>"$TRACE"\n',
         encoding="utf-8",
     )
@@ -489,7 +642,8 @@ write_if_changed() { cat >"$1"; }
         env={
             **os.environ,
             **({"KEYSTONE_ACCEL": mode} if mode else {}),
-            "PREINSTALLED": str(preinstalled).lower(),
+            "PREINSTALLED": preinstalled,
+            "PYTHONPATH": str(Path(yaml.__file__).parent.parent),
             "TRACE": str(trace),
             "VENV": str(venv),
             "SRC_DIR": str(REPO),
@@ -511,19 +665,34 @@ write_if_changed() { cat >"$1"; }
     unit = (tmp_path / "keystone.service").read_text(encoding="utf-8")
     assert "User=keystone\n" in unit
     assert "NoNewPrivileges=true\n" in unit
+    assert ('Environment="LD_LIBRARY_PATH=' in unit) == bool(cuda_lib_dirs)
+    with (REPO / "pyproject.toml").open("rb") as file:
+        project = tomllib.load(file)["project"]
     if expected == "intel":
-        with (REPO / "pyproject.toml").open("rb") as file:
-            requirements = tomllib.load(file)["project"]["optional-dependencies"]["openvino"]
-        req_str = " ".join(requirements)
-        assert actions[:2] == [
+        driver_install, *actions = actions
+        assert driver_install == (
             "apt-get install -y -qq --no-install-recommends "
-            "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2",
-            base_install,
-        ]
-        assert actions[2].startswith("pip download --quiet --disable-pip-version-check --dest ")
-        assert actions[2].endswith(f" {req_str}")
-        wheel_dir = actions[2].split("--dest ", 1)[1].split(" ", 1)[0]
-        assert actions[3:] == [
+            "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2"
+        )
+    if expected != "cuda" and "onnxruntime-gpu" in preinstalled:
+        prep, uninstall, *actions = actions
+        assert prep.startswith("pip wheel --quiet --disable-pip-version-check --wheel-dir ")
+        assert prep.endswith(f" {REPO}[mqtt]")
+        wheel_dir = prep.split("--wheel-dir ", 1)[1].split(" ", 1)[0]
+        assert not Path(wheel_dir).exists()
+        assert uninstall == "pip uninstall -y keystone onnxruntime onnxruntime-gpu"
+        base_install = (
+            "pip install --quiet --disable-pip-version-check --upgrade --no-index "
+            f"--find-links {wheel_dir} {wheel_dir}/keystone-test.whl[mqtt]"
+        )
+    if expected == "intel":
+        req_str = " ".join(project["optional-dependencies"]["openvino"])
+        app_install, download, *actions = actions
+        assert app_install == base_install
+        assert download.startswith("pip download --quiet --disable-pip-version-check --dest ")
+        assert download.endswith(f" {req_str}")
+        wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
+        assert actions == [
             "pip uninstall -y onnxruntime",
             f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} --force-reinstall {req_str}",
             "usermod -aG render keystone",
@@ -532,20 +701,50 @@ write_if_changed() { cat >"$1"; }
         assert "libze-intel-gpu1 is unavailable" in result.stderr
         assert "SupplementaryGroups=render video\n" in unit
         assert (tmp_path / "state/intel/openvino_telemetry").read_text(encoding="ascii") == "0\n"
-    else:
-        assert actions == (
-            [
-                "pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry",
-                base_install,
-            ]
-            if preinstalled else [base_install]
+    elif expected == "cuda":
+        deps = " ".join(
+            req for req in project["dependencies"] + project["optional-dependencies"]["mqtt"]
+            if not req.startswith("onnxruntime")
         )
+        app_install = [
+            f"pip install --quiet --disable-pip-version-check {deps}",
+            f"pip install --quiet --disable-pip-version-check --upgrade --no-deps {REPO}",
+        ]
+        if mode == "cuda" or "onnxruntime" in preinstalled.split():
+            download, *actions = actions
+            assert download.startswith("pip download --quiet --disable-pip-version-check --only-binary=:all: --dest ")
+            reqs = (
+                f"-r {REPO / 'docker/cuda-requirements.txt'}" if mode == "cuda"
+                else "--no-deps onnxruntime-gpu==1.26.0"
+            )
+            assert download.endswith(f" {reqs}")
+            wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
+            cleanup = "pip uninstall -y onnxruntime onnxruntime-gpu"
+            if mode == "cuda":
+                cleanup += " onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers"
+            assert actions == [
+                *app_install, cleanup,
+                f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} {reqs}",
+            ]
+            assert not Path(wheel_dir).exists()
+        else:
+            assert actions == app_install
+        if cuda_lib_dirs:
+            assert f'Environment="LD_LIBRARY_PATH={":".join(cuda_lib_dirs)}"\n' in unit
+    else:
+        cleanup_openvino = (
+            ["pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers"]
+            if preinstalled == "onnxruntime-openvino" else []
+        )
+        assert actions == [*cleanup_openvino, base_install]
         assert "SupplementaryGroups=" not in unit
         assert not (tmp_path / "state/intel/openvino_telemetry").exists()
     if preinstalled:
         assert config_path.read_text(encoding="utf-8") == original
     else:
-        assert load_config(config_path).acceleration.ffmpeg_hwaccel == "auto"
+        acceleration = load_config(config_path).acceleration
+        assert acceleration.ffmpeg_hwaccel == "auto"
+        assert acceleration.provider == ("cuda" if expected == "cuda" else "auto")
 
 
 def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
@@ -572,15 +771,71 @@ def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
             "SRC_DIR": str(REPO),
             "accel_mode": "cpu",
             "has_openvino": "false",
+            "has_cuda": "false",
         },
         capture_output=True,
         text=True,
         check=True,
     )
     assert trace.read_text(encoding="utf-8").splitlines() == [
-        "pip uninstall -y openvino openvino-telemetry",
+        "pip uninstall -y openvino openvino-telemetry openvino-genai openvino-tokenizers",
         f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
     ]
+
+
+@pytest.mark.parametrize("mode", ["", "cpu"])
+def test_native_upgrade_keeps_openvino_for_the_builtin_caption_model(tmp_path, mode):
+    """An upgrade keeps config.yaml, so its vision.provider must still pull in the OpenVINO packages."""
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition('\n[ -x "$VENV/bin/python" ]')
+    body, end, _ = tail.partition("\n# Read settings back through Keystone's own loader")
+    assert start and end
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n[ "$1" = show ] && exit 1\n'
+        'if [ "$1" = wheel ]; then touch "$5/keystone-test.whl"; fi\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(f'controller:\n  host: "{CONTROLLER}"\nvision:\n  provider: openvino\n', encoding="utf-8")
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { echo "Linux x86_64"; }
+ask() { die "Unexpected prompt"; }
+keystone_intel_render_node() { return 1; }
+apt-cache() {
+    if [ "$2" = libze-intel-gpu1 ]; then echo "  Candidate: (none)"
+    else echo "  Candidate: 1"; fi
+}
+apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
+getent() { [ "$1" = group ]; }
+install() { mkdir -p "${@: -1}"; }
+runuser() { shift 3; "$@"; }
+usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
+''' + start + body],
+        env={
+            **os.environ,
+            **({"KEYSTONE_ACCEL": mode} if mode else {}),
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "STATE_DIR": str(tmp_path / "state"),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if mode == "cpu":
+        assert result.returncode != 0
+        assert "vision.provider openvino needs the OpenVINO packages" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        installs = [line for line in trace.read_text(encoding="utf-8").splitlines() if "--force-reinstall" in line]
+        assert installs and "openvino-genai" in installs[0]
 
 
 def test_disable_openvino_telemetry_ignores_symlinks(tmp_path):
@@ -635,13 +890,21 @@ CONFIG="/etc/keystone/config.yaml"
     assert "Check controller.host" not in result.stderr
 
 
-def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):
+@pytest.mark.parametrize(
+    ("mode", "has_cuda", "failing_command"), [
+        ("intel", False, "download"),
+        ("cuda", True, "download"),
+        ("cpu", True, "wheel"),
+        ("intel", True, "wheel"),
+    ],
+)
+def test_native_install_keeps_runtime_when_backend_download_fails(tmp_path, mode, has_cuda, failing_command):
     venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
     pip.write_text(
         '#!/bin/sh\n'
         'printf "pip %s\\n" "$*" >>"$TRACE"\n'
-        'if [ "$1" = download ]; then exit 1; fi\n',
+        'if [ "$1" = "$FAILING_COMMAND" ]; then exit 1; fi\n',
         encoding="utf-8",
     )
     pip.chmod(0o755)
@@ -653,19 +916,26 @@ def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):
             "TRACE": str(trace),
             "VENV": str(venv),
             "SRC_DIR": str(REPO),
-            "accel_mode": "intel",
+            "accel_mode": mode,
+            "KEYSTONE_ACCEL": mode,
+            "FAILING_COMMAND": failing_command,
             "has_openvino": "false",
+            "has_cuda": str(has_cuda).lower(),
         },
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode != 0
-    assert "keeping the installed CPU runtime" in result.stderr
     actions = trace.read_text(encoding="utf-8").splitlines()
-    assert len(actions) == 2
-    assert actions[0] == f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
-    assert actions[1].startswith("pip download ")
+    if not has_cuda:
+        assert "keeping the installed CPU runtime" in result.stderr
+        assert len(actions) == 2
+        assert actions[0] == f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
+    else:
+        assert "keeping the installed runtime" in result.stderr
+        assert len(actions) == 1
+    assert actions[-1].startswith(f"pip {failing_command} ")
     assert not any("uninstall" in line for line in actions)
 
 
@@ -1010,24 +1280,50 @@ python3() { "$PYTHON" "$@"; }
 '''
 
 
+LATEST_RELEASE_URL = "https://github.com/seeARMS/keystone/releases/latest"
+RELEASE_TAG_URL = "https://github.com/seeARMS/keystone/releases/tag/"
+
+
 @pytest.mark.parametrize(
     ("overrides", "lookup", "download", "guest_ref", "error"),
     [
-        pytest.param({"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", "v0.1.8", "", id="explicit"),
-        pytest.param({}, "tags", "v0.1.10", "v0.1.10", "", id="newest-tag"),
+        pytest.param({"KEYSTONE_REF": "v0.1.8"}, None, "v0.1.8", "v0.1.8", "", id="explicit-tag"),
+        pytest.param(
+            {"KEYSTONE_REF": "release/0.2"}, None, "release/0.2", "release/0.2", "", id="explicit-branch",
+        ),
+        pytest.param({}, RELEASE_TAG_URL + "v0.1.10", "v0.1.10", "v0.1.10", "", id="latest-release-without-git"),
         pytest.param(
             {"KEYSTONE_INSTALL_URL": "https://installer.example.invalid/install.sh"},
-            "missing", "https://installer.example.invalid/install.sh", None, "", id="url-override",
+            None, "https://installer.example.invalid/install.sh", None, "", id="url-override",
         ),
         pytest.param(
             {"KEYSTONE_INSTALL_SCRIPT": "installer.sh", "KEYSTONE_INSTALL_URL": "ignored", "KEYSTONE_REF": "v0.1.8"},
-            "missing", None, "v0.1.8", "", id="local-override",
+            None, None, "v0.1.8", "", id="local-override",
         ),
-        pytest.param({}, "failed", None, None, "Could not look up Keystone release tags", id="lookup-failed"),
-        pytest.param({}, "empty", None, None, "No Keystone release tags matched v*", id="no-tags"),
-        pytest.param({}, "missing", None, None, "Git is required", id="no-git"),
+        pytest.param({}, "failed", None, None, "Could not look up the latest Keystone release", id="lookup-failed"),
+        pytest.param({}, "", None, None, "GitHub did not return a Keystone release tag", id="no-redirect"),
         pytest.param(
-            {"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", None,
+            {}, "https://example.invalid/seeARMS/keystone/releases/tag/v0.1.10", None, None,
+            "GitHub did not return a Keystone release tag", id="unexpected-redirect",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.1.10-rc.1", None, None,
+            "GitHub did not return a Keystone release tag", id="prerelease-tag",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.01.10", None, None,
+            "GitHub did not return a Keystone release tag", id="invalid-semver",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.1.10?x=1", None, None,
+            "GitHub did not return a Keystone release tag", id="noncanonical-release-url",
+        ),
+        pytest.param(
+            {"KEYSTONE_REF": "main/../../other"}, None, None, None,
+            "KEYSTONE_REF cannot be used in the installer download URL", id="unsafe-explicit-ref",
+        ),
+        pytest.param(
+            {"KEYSTONE_REF": "v0.1.8"}, None, "v0.1.8", None,
             "Could not download install.sh", id="download-failed",
         ),
     ],
@@ -1035,7 +1331,7 @@ python3() { "$PYTHON" "$@"; }
 def test_proxmox_installer_release_selection(tmp_path, overrides, lookup, download, guest_ref, error):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("awk", "cp", "grep", "head", "mktemp", "rm", "sed", "seq", "sort", "tail", "tr"):
+    for name in ("awk", "cp", "grep", "head", "mktemp", "rm", "seq", "sort", "tail", "tr"):
         utility = shutil.which(name)
         assert utility is not None
         (bin_dir / name).symlink_to(utility)
@@ -1049,16 +1345,14 @@ def test_proxmox_installer_release_selection(tmp_path, overrides, lookup, downlo
     )
     result = subprocess.run(
         [bash, "-euo", "pipefail", "-c", PROXMOX_COMMANDS + r'''
-if [ "$LOOKUP" != missing ]; then
-    git() {
-        printf '%s\n' "$*" >>git.log
-        if [ "$LOOKUP" = empty ]; then return 0; fi
-        printf '1\trefs/tags/v0.1.10\n2\trefs/tags/v0.1.8\n3\trefs/tags/v0.1.9\n'
-        [ "$LOOKUP" != failed ]
-    }
-fi
+! command -v git || exit 99
 curl() {
-    printf '%s\n' "$2" >>curl.log
+    printf '%s\n' "${!#}" >>curl.log
+    if [ "${!#}" = "$LATEST_RELEASE_URL" ]; then
+        [ "$LOOKUP" != failed ] || return 28
+        printf '%s' "$LOOKUP"
+        return
+    fi
     cp installer.sh "$4"
     [ "$DOWNLOAD_FAILS" = 0 ]
 }
@@ -1082,7 +1376,8 @@ source "$1"
             "KEYSTONE_ACCEL": "cpu",
             "PYTHON": sys.executable,
             "TRACE": "wrapper.log",
-            "LOOKUP": lookup,
+            "LATEST_RELEASE_URL": LATEST_RELEASE_URL,
+            "LOOKUP": lookup if lookup is not None else "failed",
             "DOWNLOAD_FAILS": "1" if error == "Could not download install.sh" else "0",
             **overrides,
         },
@@ -1091,23 +1386,19 @@ source "$1"
         timeout=15,
     )
 
-    git_log = tmp_path / "git.log"
-    if lookup == "missing":
-        assert not git_log.exists()
-    else:
-        assert git_log.read_text() == "ls-remote --tags --refs https://github.com/seeARMS/keystone.git v*\n"
-    curl_log = tmp_path / "curl.log"
-    if download is None:
-        assert not curl_log.exists()
-    else:
-        url = download if download.startswith("https:") else (
+    requested_urls = [] if lookup is None else [LATEST_RELEASE_URL]
+    if download is not None:
+        requested_urls.append(download if download.startswith("https:") else (
             f"https://raw.githubusercontent.com/seeARMS/keystone/{download}/scripts/install.sh"
-        )
-        assert curl_log.read_text() == f"{url}\n"
+        ))
+    curl_log = tmp_path / "curl.log"
+    assert (curl_log.read_text().splitlines() if curl_log.exists() else []) == requested_urls
 
     if error:
         assert result.returncode != 0
         assert error in result.stderr
+        if lookup is not None:
+            assert "KEYSTONE_REF=vX.Y.Z" in result.stderr
         assert not (tmp_path / "wrapper.log").exists()
     else:
         assert result.returncode == 0, result.stderr

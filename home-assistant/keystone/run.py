@@ -96,6 +96,8 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
         raise ValueError("Set memory_profile to full, balanced, or lite.")
 
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
+    # Off by default, as in standalone installs: the first backfill can take hours.
+    env["KEYSTONE_EMBEDDINGS_RETROACTIVE"] = str(options.get("backfill_older_events", False)).lower()
     env |= INGRESS_ENV | profile_env
     embeddings_model = option("embeddings_model") or "openai-vit-l-14"
     env["KEYSTONE_EMBEDDINGS_MODEL"] = embeddings_model
@@ -114,6 +116,12 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
         env["KEYSTONE_VISION_PROVIDER"] = "disabled"
         return env
 
+    if provider == "openvino":
+        # Built-in model (amd64/Intel image): no endpoint or key; Keystone validates the model.
+        env["KEYSTONE_VISION_PROVIDER"] = provider
+        if model:
+            env["KEYSTONE_VISION_MODEL"] = model
+        return env
     if provider not in {"ollama", "openai-compatible", "openai", "anthropic", "gemini"}:
         raise ValueError("Select a supported vision_provider.")
     if provider == "openai-compatible" and not url:

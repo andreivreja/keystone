@@ -32,6 +32,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from .acceleration import explicit_decode_warning
 from .aiport_animal import AnimalDecision, AnimalVerifier
 from .aiport_audio import (
     ALL_PROTECT_AUDIO_TYPES,
@@ -1135,6 +1136,12 @@ class AiPortService:
             else None
         )
 
+        decode_warning = await asyncio.to_thread(
+            explicit_decode_warning, self.config.acceleration, self.config.ffmpeg_path,
+        )
+        if decode_warning:
+            LOG.warning("%s", decode_warning)
+
         # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
         await self.detector.prepare()
 
@@ -1941,10 +1948,17 @@ class AiPortService:
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
+            transcode_vaapi_device=self._relay_transcode_device(),
         )
         for channel, (destination, stream_name) in cam.channels.items():
             relay.set_channel(channel, destination, stream_name)
         return relay
+
+    def _relay_transcode_device(self) -> str:
+        accel = self.config.acceleration
+        if accel.enabled and accel.ffmpeg_hwaccel in {"auto", "vaapi"} and probe_vaapi_device(accel.ffmpeg_device):
+            return accel.ffmpeg_device
+        return ""
 
     @staticmethod
     def _local_flv_relay(cam: PairedCameraState) -> FlvStreamRelay | None:
@@ -2918,7 +2932,10 @@ class AiPortService:
             tid = plate.vehicle_tracker_id
             if tid is None:
                 continue
-            voter = cam.plate_votes.setdefault(tid, PlateVoteTracker())
+            voter = cam.plate_votes.get(tid)
+            if voter is None:
+                formats = getattr(self.lpr, "plate_formats", None)
+                voter = cam.plate_votes[tid] = PlateVoteTracker(formats=formats)
             voter.add(plate)
             chosen = voter.consensus() or plate
             if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):

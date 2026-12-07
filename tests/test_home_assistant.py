@@ -25,6 +25,7 @@ FEATURE_ENV = {
     "ai_port": "KEYSTONE_AIPORT_ENABLED",
 }
 ENABLED_FEATURES = dict.fromkeys(FEATURE_ENV.values(), "true")
+BACKFILL_OFF = {"KEYSTONE_EMBEDDINGS_RETROACTIVE": "false"}
 BALANCED_MEMORY_ENV = {
     "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
     "KEYSTONE_EMBEDDINGS_THREADS": "2",
@@ -106,6 +107,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
     env = app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None, **profile_options})
     assert env == {
         **ENABLED_FEATURES,
+        **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
@@ -219,6 +221,19 @@ def test_each_feature_defaults_on_and_can_be_disabled(option, variable):
     assert {key: env[key] for key in FEATURE_ENV.values()} == ENABLED_FEATURES | {variable: "false"}
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_backfill_defaults_off_and_sets_retroactive_processing(enabled, monkeypatch):
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["schema"]["backfill_older_events"] == "bool"
+    assert manifest["options"]["backfill_older_events"] is False
+
+    options = {**manifest["options"], "controller_ip": CONSOLE_IP, "backfill_older_events": enabled}
+    for key, value in app_environment(options).items():
+        monkeypatch.setenv(key, value)
+    config = load_config(APP_DIR.parents[1] / "config.example.yaml")
+    assert config.embeddings.retroactive_processing is enabled
+
+
 @pytest.mark.parametrize(
     ("provider", "url", "model", "key"),
     [
@@ -228,6 +243,7 @@ def test_each_feature_defaults_on_and_can_be_disabled(option, variable):
         ("anthropic", "", "my-model", "example-key"),
         ("gemini", "", "gemini-3.5-flash-lite", "example-key"),
         ("disabled", "http://192.0.2.20:11434", "my-model", "example-key"),
+        ("openvino", "", "qwen3-vl-2b", ""),
     ],
 )
 def test_options_map_to_aio_environment(provider, url, model, key):
@@ -242,6 +258,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
     )
     expected = {
         **ENABLED_FEATURES,
+        **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
@@ -259,6 +276,19 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         if key:
             expected["KEYSTONE_VISION_API_KEY"] = key
     assert env == expected
+
+
+def test_openvino_vision_needs_no_endpoint_model_or_key():
+    env = app_environment(
+        {
+            "controller_ip": CONSOLE_IP,
+            "vision_provider": "openvino",
+            "vision_base_url": "http://192.0.2.20:11434",
+            "vision_api_key": "example-key",
+        }
+    )
+    assert env["KEYSTONE_VISION_PROVIDER"] == "openvino"
+    assert not {"KEYSTONE_VISION_BASE_URL", "KEYSTONE_VISION_MODEL", "KEYSTONE_VISION_API_KEY"} & env.keys()
 
 
 @pytest.mark.parametrize(

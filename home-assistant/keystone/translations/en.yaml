@@ -19,13 +19,13 @@ configuration:
       requires re-indexing older Keystone events for them to match the new model.
   vision_provider:
     name: Vision provider
-    description: Choose a provider for optional event descriptions.
+    description: Choose a provider for optional event descriptions. openvino runs a built-in model on this machine (amd64; Intel GPU or CPU) with no separate server.
   vision_base_url:
     name: Vision endpoint
     description: Set the base URL of your local vision API. Leave blank to skip descriptions with Ollama, or to use the public OpenAI, Anthropic, or Gemini endpoint.
   vision_model:
     name: Vision model
-    description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b.
+    description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b. For openvino, choose qwen3-vl-2b, qwen3-vl-4b (default) or qwen3-vl-8b.
   vision_api_key:
     name: Vision API key
     description: Required for OpenAI, Anthropic, and Gemini. Optional for OpenAI-compatible endpoints that use bearer tokens.
@@ -44,3 +44,8 @@ configuration:
   ai_port:
     name: AI Port
     description: Enable a virtual AI Port for paired cameras. Free TCP port 443 on the Home Assistant OS host before enabling.
+  backfill_older_events:
+    name: Backfill older events
+    description: >-
+      Index events recorded before Keystone was adopted so Find Anything can search them. Requires Protect 7.3.74
+      or later. A large recording history can take hours. New events are processed first.

@@ -9,13 +9,17 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
-from .config import VisionConfig
+from .config import AccelerationConfig, VisionConfig
+
+if TYPE_CHECKING:
+    from .vlm_openvino import OpenVinoCaptioner
 
 LOG = logging.getLogger(__name__)
 
@@ -48,7 +52,7 @@ def normalize_vision_option(option: str, value: str, choices: tuple[str, ...]) -
 
 NAME_RULES = (
     "Never guess, infer, or invent a person's name. Only if a 'Known people' line is provided may you "
-    "refer to those listed people by name (e.g. 'Alex walks up to the front door'), and only for the "
+    "refer to those listed people by name, and only for the "
     "person in the frames that the line refers to; describe everyone else generically.\n"
 )
 
@@ -129,14 +133,29 @@ class VisionResult:
     vehicle_interaction: str | None = None
 
 
+def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
+    return [" ".join(str(label).split()) for label in (labels or []) if str(label).strip()]
+
+
 def build_people_line(people: list[str] | None) -> str:
     """Render the verified-identity line injected into the user prompt ('' when none)."""
-    cleaned = [" ".join(str(p).split()) for p in (people or []) if str(p).strip()]
+    cleaned = _clean_prompt_labels(people)
     if not cleaned:
         return ""
     return (
         "Known people: " + "; ".join(cleaned) + ". Use the name naturally as the subject "
         "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+    )
+
+
+def build_vehicles_line(vehicles: list[str] | None) -> str:
+    """Render vehicle labels separately from verified person names."""
+    cleaned = _clean_prompt_labels(vehicles)
+    if not cleaned:
+        return ""
+    return (
+        "Known vehicles: " + "; ".join(cleaned) + ". Use the label naturally for that vehicle only; "
+        "do not name any person unless listed under 'Known people'."
     )
 
 
@@ -456,15 +475,33 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
+    """Resolve the chat URL and, for a custom prefix, the legacy /v1 fallback."""
+    base = urlsplit(base_url)._replace(fragment="")
+    path = base.path.rstrip("/")
+    chat_path = "/chat/completions"
+    if path.endswith(chat_path):
+        return base._replace(path=path).geturl(), None
+    url = base._replace(path=f"{path or '/v1'}{chat_path}").geturl()
+    if not path or path.endswith("/v1"):
+        return url, None
+    return url, base._replace(path=f"{path}/v1{chat_path}").geturl()
+
+
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
 
 class VisionClient:
-    """Async VLM client supporting Ollama, OpenAI-compatible, and Anthropic APIs."""
+    """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a built-in OpenVINO model."""
 
-    def __init__(self, config: VisionConfig) -> None:
+    def __init__(self, config: VisionConfig, *, acceleration: AccelerationConfig | None = None) -> None:
         self.config = config
+        self.local: OpenVinoCaptioner | None = None
+        if self.enabled and config.provider.lower() == "openvino":
+            from .vlm_openvino import OpenVinoCaptioner
+
+            self.local = OpenVinoCaptioner(config, acceleration)
         self.auth_error: str | None = None
         self._api_key = ""
         if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
@@ -473,6 +510,7 @@ class VisionClient:
         # Request changes each model's OpenAI-compatible server asked for, per response_format
         # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
         self._openai_fixes: dict[tuple[str, str], set[str]] = {}
+        self._openai_last_url: str | None = None
         # A retry that reached the backend confirms it accepts the larger budget.
         self._reasoning_model: str | None = None
 
@@ -493,6 +531,26 @@ class VisionClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self.local is not None:
+            self.local.close()
+
+    def begin_shutdown(self) -> None:
+        """Tell a built-in model load in its worker thread to stop at its next stage."""
+        if self.local is not None:
+            self.local.begin_shutdown()
+
+    async def prepare(self) -> None:
+        """Download and load the built-in model ahead of the first caption (no-op for remote providers)."""
+        if self.local is not None:
+            await self.local.prepare()
+
+    @property
+    def ready(self) -> bool:
+        return self.enabled and not self.auth_error and (self.local is None or self.local.state == "ready")
+
+    @property
+    def last_error(self) -> str | None:
+        return self.auth_error or (self.local.last_error if self.local is not None else None)
 
     async def describe(
         self,
@@ -503,12 +561,13 @@ class VisionClient:
         hint: str = "",
         summary_only: bool = False,
         people: list[str] | None = None,
+        vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
-        ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
-        when empty the model is told nothing about names and must describe people generically.
+        ``people`` lists verified person identities. ``vehicles`` lists vehicle labels,
+        including plate reads. The prompt permits personal names only from ``people``.
         """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
@@ -603,10 +662,12 @@ class VisionClient:
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
                     "and attribute values in lowercase English."
                 )
-        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
+        vehicles_line = build_vehicles_line(vehicles)
+        if vehicles_line:
+            user_prompt += f"\n{vehicles_line}"
         focus_line = build_focus_line(focus_objects)
         if focus_line:
             user_prompt += f"\n{focus_line}"
@@ -620,6 +681,7 @@ class VisionClient:
             )
 
         provider = self.config.provider.lower()
+        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
         if provider == "ollama":
             raw_text = await self._call_ollama(
                 system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
@@ -631,6 +693,10 @@ class VisionClient:
         elif provider == "anthropic":
             raw_text = await self._call_anthropic(
                 system_prompt, user_prompt, b64_images, max_tokens=max_tokens
+            )
+        elif self.local is not None:
+            raw_text = await self.local.generate(
+                system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
             )
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
@@ -678,13 +744,7 @@ class VisionClient:
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        if base.endswith("/chat/completions"):
-            url = base
-        elif base.endswith(("/v1", "/openai")):
-            url = f"{base}/chat/completions"
-        else:
-            url = f"{base}/v1/chat/completions"
+        url, fallback_url = _openai_chat_urls(self.config.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -723,7 +783,9 @@ class VisionClient:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            return _openai_answer(await self._post_openai(url, payload, headers, fix_key))
+            return _openai_answer(
+                await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
+            )
 
         return await self._complete(send, max_tokens or self.config.max_tokens)
 
@@ -780,17 +842,35 @@ class VisionClient:
             return await resp.json()
 
     async def _post_openai(
-        self, url: str, payload: dict[str, Any], headers: dict[str, str], fix_key: tuple[str, str]
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        fix_key: tuple[str, str],
+        *,
+        fallback_url: str | None,
     ) -> dict[str, Any]:
         session = await self._get_session()
+        if fallback_url is not None and fallback_url == self._openai_last_url:
+            url, fallback_url = fallback_url, url
+        first_404: str | None = None
         fixes: list[str] = []
         while True:
             async with session.post(url, json=payload, headers=headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
+                    data = await resp.json()
+                    self._openai_last_url = url
                     self._openai_fixes.setdefault(fix_key, set()).update(fixes)
-                    return await resp.json()
+                    return data
                 body = await resp.text()
+                if resp.status == 404:
+                    if fallback_url is not None:
+                        first_404 = body
+                        url, fallback_url = fallback_url, None
+                        continue
+                    if first_404 is not None:
+                        body = first_404
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
                     raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")

@@ -66,6 +66,7 @@ _FLV_AUDIO = 0x08
 _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
 _FLV_AVC_CODEC_TAG = 7
+_STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
 # The relay maps video first, so the optional audio output is 0:1.
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
@@ -125,6 +126,10 @@ _EXTENDED_TRAILER = struct.Struct(">IIq")
 
 class _AudioHeaderError(Exception):
     """FFmpeg stalled or exited before writing an FLV header with audio enabled."""
+
+
+class _TranscodeSwitch(Exception):
+    """Protect rejected the camera's codec; reconnect with a VA-API H.264 encode."""
 
 
 class _ClockProbeStartupError(Exception):
@@ -243,6 +248,65 @@ def normalize_avc_sequence_header(data: bytes) -> bytes:
         + struct.pack(">H", len(pps0))
         + pps0
     )
+
+
+def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
+    """Remove SEI and AUD from an FLV AVC NALU payload for Protect live view.
+
+    Preserve the FLV video header and all other length-prefixed NAL units verbatim.
+    Return the original payload for clean or malformed data, or None when only
+    SEI and AUD were present.
+    """
+    if (
+        len(data) < 5
+        or data[0] & 0x0F != _FLV_AVC_CODEC_TAG
+        or data[1] != 0x01
+        or nal_length_size not in (1, 2, 3, 4)
+    ):
+        return data
+
+    pos = keep_from = 5
+    kept: list[bytes] | None = None
+    while pos < len(data):
+        nal_start = pos + nal_length_size
+        if nal_start > len(data):
+            return data
+        nal_len = int.from_bytes(data[pos:nal_start], "big")
+        nal_end = nal_start + nal_len
+        if not nal_len or nal_end > len(data):
+            return data
+        if data[nal_start] & 0x1F in _STRIPPED_AVC_NAL_TYPES:
+            if kept is None:
+                kept = []
+            if keep_from < pos:
+                kept.append(data[keep_from:pos])
+            keep_from = nal_end
+        pos = nal_end
+
+    if kept is None:
+        return data
+    if keep_from < pos:
+        kept.append(data[keep_from:pos])
+    return data[:5] + b"".join(kept) if kept else None
+
+
+def _update_gop_cache(
+    tags: list[tuple[int, bytes]],
+    total_bytes: int,
+    ts_ms: int,
+    wire: bytes,
+    *,
+    is_keyframe: bool,
+) -> tuple[list[tuple[int, bytes]], int]:
+    if is_keyframe:
+        return [(ts_ms, wire)], len(wire)
+    if not tags:
+        return tags, total_bytes
+    if total_bytes + len(wire) <= MAX_GOP_CACHE_BYTES:
+        tags.append((ts_ms, wire))
+        return tags, total_bytes + len(wire)
+    # Drop truncated GOP so late joiners wait for the next clean IDR keyframe.
+    return [], 0
 
 
 _STREAM_NAME_PLACEHOLDER = "__KEYSTONE_STREAM__"
@@ -386,8 +450,13 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
+        transcode_vaapi_device: str = "",
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        # VA-API render node used to re-encode a non-H.264 (e.g. H.265) source as H.264.
+        self.transcode_vaapi_device = transcode_vaapi_device
+        self.transcoding = False
+        self._transcode_verified = False  # True once a re-encoded stream has reached Protect
         self.device_id = device_id
         self.rtsp_url = rtsp_url
         self.destination = destination
@@ -787,6 +856,8 @@ class FlvStreamRelay:
                 raise
             except _ClockProbeStartupError:
                 delay = 0.0  # Reconnect without the probe during its cooldown.
+            except _TranscodeSwitch:
+                delay = 0.0
             except _AudioHeaderError as exc:
                 if self._stopped:
                     break
@@ -823,6 +894,15 @@ class FlvStreamRelay:
                 if self._last_stderr:
                     detail = f"{detail} (ffmpeg: {self._last_stderr})"
                 self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
+                if self.transcoding and not self._transcode_verified:
+                    # The VA-API encode has never worked here; give up as for a plain H.265
+                    # rejection so analysis falls back to direct RTSP.
+                    self.avc_incompatible = True
+                    self.last_error = (
+                        "Re-encoding the camera stream to H.264 with VA-API failed, and AI Port "
+                        "live view and recording require H.264 (AVC). Set the camera's main stream "
+                        f"encoding to H.264 ({self.last_error})"
+                    )
                 if self.avc_incompatible:
                     LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
                     break
@@ -967,16 +1047,26 @@ class FlvStreamRelay:
             "1000000",
             "-analyzeduration",
             "2000000",
-            "-i",
-            self.rtsp_url,
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
+        ]
+        if self.transcoding:
+            args.extend([
+                "-hwaccel", "vaapi", "-hwaccel_device", self.transcode_vaapi_device,
+                "-hwaccel_output_format", "vaapi",
+            ])
+        args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
+        if self.transcoding:
+            # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
+            args.extend([
+                "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
+                "-b:v", "8M", "-maxrate", "12M", "-force_key_frames", "source",
+            ])
+        else:
+            args.extend(["-c:v", "copy"])
+        args.extend([
             # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
             "-tag:v",
             str(_FLV_AVC_CODEC_TAG),
-        ]
+        ])
         if self._use_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
         else:
@@ -1072,6 +1162,13 @@ class FlvStreamRelay:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
                 if _FLV_AVC_TAG_REJECTION in self._last_stderr:
+                    if self.transcode_vaapi_device and not self.transcoding:
+                        self.transcoding = True
+                        LOG.info(
+                            "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
+                            self.device_id, self.transcode_vaapi_device,
+                        )
+                        raise _TranscodeSwitch from exc
                     self.avc_incompatible = True
                     raise RuntimeError(
                         "AI Port live view and recording require H.264 (AVC). "
@@ -1093,8 +1190,12 @@ class FlvStreamRelay:
             cached_metadata: bytes | None = None
             cached_avc_seq: bytes | None = None
             cached_aac_seq: bytes | None = None
+            avc_nal_length_size = 4
+            logged_nal_strip = False
             gop_tags: list[tuple[int, bytes]] = []
             gop_bytes = 0
+            local_gop_tags: list[tuple[int, bytes]] = []
+            local_gop_bytes = 0
 
             while not self._stopped and (self._sinks or self.has_local_consumers):
                 tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
@@ -1122,12 +1223,16 @@ class FlvStreamRelay:
                     continue
 
                 if tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00:
+                    if data_size >= 10 and data[5] == 0x01:
+                        avc_nal_length_size = (data[9] & 0x03) + 1
                     cached_avc_seq = normalize_avc_sequence_header(data)
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
                         gop_tags = []
                         gop_bytes = 0
+                        local_gop_tags = []
+                        local_gop_bytes = 0
                         self._gop = []
                     self._avc_sequence = data
                     self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False))
@@ -1153,9 +1258,20 @@ class FlvStreamRelay:
                             self._write_to_sink(sink, seq_wire)
                     continue
 
+                protect_data: bytes | None = data
+                if tag_type == _FLV_VIDEO:
+                    protect_data = strip_avc_aux_nalus(data, nal_length_size=avc_nal_length_size)
+                    if protect_data is not data and not logged_nal_strip:
+                        LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
+                        logged_nal_strip = True
+
                 now_mono = time.monotonic()
                 is_keyframe = (
-                    tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x01
+                    tag_type == _FLV_VIDEO
+                    and data_size >= 2
+                    and data[0] == 0x17
+                    and data[1] == 0x01
+                    and protect_data is not None
                 )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
@@ -1164,6 +1280,7 @@ class FlvStreamRelay:
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established:
                         self._stream_established = True
+                        self._transcode_verified |= self.transcoding
                         if self._consecutive_failures > 0:
                             LOG.info(
                                 "FLV relay for %s (%s) recovered after %d failed attempt(s)",
@@ -1175,23 +1292,29 @@ class FlvStreamRelay:
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
 
+                # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
+                local_gop_tags, local_gop_bytes = _update_gop_cache(
+                    local_gop_tags, local_gop_bytes, ts_ms, raw_wire, is_keyframe=is_keyframe
+                )
                 if is_keyframe:
-                    gop_tags = [(ts_ms, raw_wire)]
-                    self._keyframe = gop_tags[0]
+                    self._keyframe = local_gop_tags[0]
                     self._keyframe_at = now_mono
                     self._media_changed.set()
-                    gop_bytes = len(raw_wire)
-                elif gop_tags:
-                    if gop_bytes + len(raw_wire) <= MAX_GOP_CACHE_BYTES:
-                        gop_tags.append((ts_ms, raw_wire))
-                        gop_bytes += len(raw_wire)
-                    else:
-                        # Drop truncated GOP so late joiners wait for the next clean IDR keyframe
-                        gop_tags = []
-                        gop_bytes = 0
-                self._gop = gop_tags
+                self._gop = local_gop_tags
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     self._publish_local(tag_type, std_wire)
+
+                if protect_data is None:
+                    continue
+
+                protect_wire = (
+                    raw_wire
+                    if protect_data is data
+                    else build_flv_tag(_FLV_VIDEO, protect_data, ts_ms)
+                )
+                gop_tags, gop_bytes = _update_gop_cache(
+                    gop_tags, gop_bytes, ts_ms, protect_wire, is_keyframe=is_keyframe
+                )
 
                 any_active = False
                 for sink in list(self._sinks.values()):
@@ -1221,7 +1344,7 @@ class FlvStreamRelay:
                             continue
                         sink.last_sync_mono = now_mono
 
-                    if self._write_to_sink(sink, raw_wire):
+                    if self._write_to_sink(sink, protect_wire):
                         any_active = True
 
                 self.running = any_active and bool(self._sinks)
