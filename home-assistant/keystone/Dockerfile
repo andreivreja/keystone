@@ -22,7 +22,8 @@ RUN set -eu; \
     rm -f "$temp_dir"/*-dbgsym_*.deb; \
     apt-get update; \
     apt-get install -y --no-install-recommends "$temp_dir"/*.deb; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    pip install --no-cache-dir "openvino-genai>=2026.2.0"
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION} AS base-arm64
 FROM base-${TARGETARCH}
 
