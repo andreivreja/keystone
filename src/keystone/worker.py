@@ -3835,9 +3835,10 @@ class WorkerService:
         # legacy format=ubv is rewritten).
         media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
         query = dict(parse_qsl(urlsplit(media_url).query))
-        event_start_ms = int(body.get("start") or query.get("start") or 0)
+        req_start_ms = int(body.get("start") or query.get("start") or 0)
         event_end_ms = int(body.get("end") or query.get("end") or 0)
         media, headers = await self._fetch_media(media_url)
+        event_start_ms = req_start_ms or (export_start_ms(headers) or 0)
 
         error: Exception | None = None
         segments: list[dict[str, Any]] = []
@@ -3856,7 +3857,7 @@ class WorkerService:
                 )
                 segments = event_stt_segments(
                     raw, int(audio_seconds * 1000), headers,
-                    start_ms=event_start_ms,
+                    start_ms=req_start_ms,
                     end_ms=event_end_ms,
                 )
         except asyncio.CancelledError:
@@ -4755,12 +4756,14 @@ class WorkerService:
         body = job.payload
         camera_id = str(body["camera"])
         event_id = str(body["event"])
-        start_ms = int(body.get("start") or body.get("keyMoment") or 0)
+        img_url = self._resolve_controller_url(str(body["reqUrl"]))
+        img_query = dict(parse_qsl(urlsplit(img_url).query))
+        start_ms = int(body.get("start") or body.get("keyMoment") or img_query.get("start") or img_query.get("ts") or 0)
         end_ms = int(body.get("end") or start_ms)
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_metadata(job, start_ms, end_ms)
             LOG.debug("describeImage indexing event=%s cam=%s selected=[] (caption only)", event_id, camera_id)
-        img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+        img_bytes = await self._fetch_bytes(img_url)
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
             self.config.embeddings.enabled

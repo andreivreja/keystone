@@ -921,10 +921,18 @@ describe("protectPlaybackUrl", () => {
     expect(protectPlaybackUrl("", "0123456789abcdef01234567", 1796711004856)).toBeNull()
   })
 
-  it("prefers eventStartMs over completion timestamp and falls back to timestamp minus elapsedMs", () => {
+  it("prefers eventStartMs over completion timestamp and falls back to ObjectId time or timestamp minus elapsedMs", () => {
     expect(eventPlaybackTimestamp({ eventStartMs: 1_796_717_917_298, timestamp: 1_796_717_973_616, elapsedMs: 42_000 })).toBe(
       1_796_717_917_298,
     )
+    // 0x6b18171e * 1000 = 1796740894000 (earlier than completion - elapsedMs)
+    expect(
+      eventPlaybackTimestamp({
+        eventId: "6b18171e0000000000000001",
+        timestamp: 1_796_740_946_000,
+        elapsedMs: 2_503,
+      }),
+    ).toBe(1_796_740_894_000)
     expect(eventPlaybackTimestamp({ timestamp: 1_796_717_973_616, elapsedMs: 42_000 })).toBe(1_796_717_931_616)
     expect(eventPlaybackTimestamp({ timestamp: 1_796_717_973_616 })).toBe(1_796_717_973_616)
   })

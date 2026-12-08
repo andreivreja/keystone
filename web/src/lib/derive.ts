@@ -488,14 +488,23 @@ function resolveProtectCameraId(
   return matches.length === 1 ? matches[0] : null
 }
 
-/** Best playback timestamp (ms): Protect's event start time, or completion time minus processing duration. */
-export function eventPlaybackTimestamp(item: Pick<FeedEvent, "eventStartMs" | "timestamp" | "elapsedMs">): number {
+/** Best playback timestamp (ms): Protect's event start time, ObjectId creation time, or completion minus processing. */
+export function eventPlaybackTimestamp(
+  item: Pick<FeedEvent, "eventStartMs" | "eventId" | "timestamp" | "elapsedMs">,
+): number {
   const eventStart = Math.trunc(num(item.eventStartMs))
   if (eventStart > 0) return eventStart
   const ts = Math.trunc(num(item.timestamp))
   const elapsed = Math.trunc(num(item.elapsedMs))
-  if (ts > 0 && elapsed > 0 && ts > elapsed) return ts - elapsed
-  return ts
+  let fallback = ts > 0 && elapsed > 0 && ts > elapsed ? ts - elapsed : ts
+  const evId = str(item.eventId)
+  if (ts > 0 && PROTECT_CAMERA_ID_RE.test(evId)) {
+    const oidMs = Number.parseInt(evId.slice(0, 8), 16) * 1000
+    if (oidMs > 0 && oidMs <= ts && ts - oidMs <= 86_400_000) {
+      fallback = Math.min(fallback, oidMs)
+    }
+  }
+  return fallback
 }
 
 /** Build a direct UniFi Protect timelapse URL for a camera event. */
