@@ -346,6 +346,7 @@ export interface FaceScan {
 export interface FeedEvent {
   historyId?: number
   timestamp?: number
+  eventStartMs?: number
   kind?: string
   type?: string
   subtype?: string

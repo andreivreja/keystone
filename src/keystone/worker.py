@@ -3834,6 +3834,9 @@ class WorkerService:
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
         # legacy format=ubv is rewritten).
         media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
+        query = dict(parse_qsl(urlsplit(media_url).query))
+        event_start_ms = int(body.get("start") or query.get("start") or 0)
+        event_end_ms = int(body.get("end") or query.get("end") or 0)
         media, headers = await self._fetch_media(media_url)
 
         error: Exception | None = None
@@ -3851,11 +3854,10 @@ class WorkerService:
                 raw = await asyncio.wait_for(
                     self.stt.transcribe(audio), timeout=self.config.stt.timeout_seconds
                 )
-                query = dict(parse_qsl(urlsplit(media_url).query))
                 segments = event_stt_segments(
                     raw, int(audio_seconds * 1000), headers,
-                    start_ms=int(body.get("start") or query.get("start") or 0),
-                    end_ms=int(body.get("end") or query.get("end") or 0),
+                    start_ms=event_start_ms,
+                    end_ms=event_end_ms,
                 )
         except asyncio.CancelledError:
             raise
@@ -3882,7 +3884,7 @@ class WorkerService:
         transcript = " ".join(seg["text"] for seg in segments)[:500]
         now_ms = int(time.time() * 1000)
         cam_name = self._camera_label(camera_id)
-        stt_record = {
+        stt_record: dict[str, Any] = {
             "timestamp": now_ms,
             "cameraId": camera_id,
             "cameraName": cam_name,
@@ -3893,6 +3895,8 @@ class WorkerService:
             "sttSegments": len(segments),
             "elapsedMs": elapsed_ms,
         }
+        if event_start_ms > 0:
+            stt_record["eventStartMs"] = event_start_ms
         self.recent_events.appendleft(stt_record)
         await self.record_activity(
             {
@@ -4724,6 +4728,8 @@ class WorkerService:
             "protectCallbackDelivered": delivered,
             "elapsedMs": total_ms,
         }
+        if start_ms > 0:
+            event_record["eventStartMs"] = start_ms
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
@@ -4943,6 +4949,8 @@ class WorkerService:
             "faces": face_result.to_dict() if face_result else None,
             "elapsedMs": elapsed_ms,
         }
+        if start_ms > 0:
+            activity["eventStartMs"] = start_ms
         if skip_reason is not None:
             activity["captionSkipped"] = skip_reason
         await self.record_activity(activity, thumb_jpeg=self._pick_activity_thumb(face_result, None))
@@ -5262,18 +5270,21 @@ class WorkerService:
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
+        summary_activity: dict[str, Any] = {
+            "kind": "caption",
+            "subtype": "on_demand",
+            "cameraId": cam_id,
+            "cameraName": self._camera_label(cam_id) if cam_id else "",
+            "eventId": evt_id,
+            "description": vlm_result.description,
+            "identities": [i.to_dict() for i in identities],
+            "faces": face_result.to_dict() if face_result else None,
+            "elapsedMs": elapsed_ms,
+        }
+        if ev_start_ms > 0:
+            summary_activity["eventStartMs"] = ev_start_ms
         await self.record_activity(
-            {
-                "kind": "caption",
-                "subtype": "on_demand",
-                "cameraId": cam_id,
-                "cameraName": self._camera_label(cam_id) if cam_id else "",
-                "eventId": evt_id,
-                "description": vlm_result.description,
-                "identities": [i.to_dict() for i in identities],
-                "faces": face_result.to_dict() if face_result else None,
-                "elapsedMs": elapsed_ms,
-            },
+            summary_activity,
             thumb_jpeg=self._pick_activity_thumb(face_result, None),
         )
         LOG.info(

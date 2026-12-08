@@ -16,7 +16,14 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import type { FeedItem } from "@/lib/derive"
-import { audioChip, FACE_REJECT_HINTS, itemKind, protectPlaybackUrl, uniquePlates } from "@/lib/derive"
+import {
+  audioChip,
+  eventPlaybackTimestamp,
+  FACE_REJECT_HINTS,
+  itemKind,
+  protectPlaybackUrl,
+  uniquePlates,
+} from "@/lib/derive"
 import { fmtDateTime, fmtLatency, fmtPercent, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
 
@@ -74,7 +81,13 @@ function EventDetail({
   cameras?: KeystoneStatus["cameras"]
 }) {
   const kind = itemKind(item)
-  const protectUrl = protectPlaybackUrl(controllerHost, item.cameraId, item.timestamp, item.cameraName, cameras)
+  const protectUrl = protectPlaybackUrl(
+    controllerHost,
+    item.cameraId,
+    eventPlaybackTimestamp(item),
+    item.cameraName,
+    cameras,
+  )
   const plates = uniquePlates(item)
   const audio = audioChip(item)
   const transcript = String(item.transcript ?? "").trim()

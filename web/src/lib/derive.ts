@@ -488,6 +488,16 @@ function resolveProtectCameraId(
   return matches.length === 1 ? matches[0] : null
 }
 
+/** Best playback timestamp (ms): Protect's event start time, or completion time minus processing duration. */
+export function eventPlaybackTimestamp(item: Pick<FeedEvent, "eventStartMs" | "timestamp" | "elapsedMs">): number {
+  const eventStart = Math.trunc(num(item.eventStartMs))
+  if (eventStart > 0) return eventStart
+  const ts = Math.trunc(num(item.timestamp))
+  const elapsed = Math.trunc(num(item.elapsedMs))
+  if (ts > 0 && elapsed > 0 && ts > elapsed) return ts - elapsed
+  return ts
+}
+
 /** Build a direct UniFi Protect timelapse URL for a camera event. */
 export function protectPlaybackUrl(
   controllerHost: unknown,

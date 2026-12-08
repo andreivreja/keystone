@@ -8,6 +8,7 @@ import {
   deriveCameras,
   deriveServices,
   detectAcceleration,
+  eventPlaybackTimestamp,
   itemCategories,
   itemKind,
   matchesSearch,
@@ -918,5 +919,13 @@ describe("protectPlaybackUrl", () => {
       "https://192.0.2.10/protect/playback",
     )
     expect(protectPlaybackUrl("", "0123456789abcdef01234567", 1796711004856)).toBeNull()
+  })
+
+  it("prefers eventStartMs over completion timestamp and falls back to timestamp minus elapsedMs", () => {
+    expect(eventPlaybackTimestamp({ eventStartMs: 1_796_717_917_298, timestamp: 1_796_717_973_616, elapsedMs: 42_000 })).toBe(
+      1_796_717_917_298,
+    )
+    expect(eventPlaybackTimestamp({ timestamp: 1_796_717_973_616, elapsedMs: 42_000 })).toBe(1_796_717_931_616)
+    expect(eventPlaybackTimestamp({ timestamp: 1_796_717_973_616 })).toBe(1_796_717_973_616)
   })
 })
