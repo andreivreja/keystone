@@ -1,10 +1,11 @@
 import type * as React from "react"
-import { ChevronDown } from "lucide-react"
+import { ChevronDown, ExternalLink } from "lucide-react"
 import { cn } from "cn"
 
 import { EventMedia, IdentityBadges, KIND_META, PlateBadge } from "@/components/activity"
 import { CopyJsonButton, focusSheet, KvTree } from "@/components/kv-tree"
 import { SoftBadge } from "@/components/status"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import {
   Sheet,
@@ -15,7 +16,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import type { FeedItem } from "@/lib/derive"
-import { audioChip, FACE_REJECT_HINTS, itemKind, uniquePlates } from "@/lib/derive"
+import { audioChip, FACE_REJECT_HINTS, itemKind, protectPlaybackUrl, uniquePlates } from "@/lib/derive"
 import { fmtDateTime, fmtLatency, fmtPercent, num } from "@/lib/format"
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -42,16 +43,27 @@ function Rows({ rows }: { rows: [string, React.ReactNode][] }) {
   )
 }
 
-export function EventSheet({ item, onOpenChange }: { item: FeedItem | null; onOpenChange: (open: boolean) => void }) {
+export function EventSheet({
+  item,
+  controllerHost,
+  onOpenChange,
+}: {
+  item: FeedItem | null
+  controllerHost?: string
+  onOpenChange: (open: boolean) => void
+}) {
   return (
     <Sheet open={Boolean(item)} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full gap-0 outline-none sm:max-w-lg" onOpenAutoFocus={focusSheet}>{item && <EventDetail item={item} />}</SheetContent>
+      <SheetContent className="w-full gap-0 outline-none sm:max-w-lg" onOpenAutoFocus={focusSheet}>
+        {item && <EventDetail item={item} controllerHost={controllerHost} />}
+      </SheetContent>
     </Sheet>
   )
 }
 
-function EventDetail({ item }: { item: FeedItem }) {
+function EventDetail({ item, controllerHost }: { item: FeedItem; controllerHost?: string }) {
   const kind = itemKind(item)
+  const protectUrl = protectPlaybackUrl(controllerHost, item.cameraId, item.timestamp)
   const plates = uniquePlates(item)
   const audio = audioChip(item)
   const transcript = String(item.transcript ?? "").trim()
@@ -184,7 +196,15 @@ function EventDetail({ item }: { item: FeedItem }) {
         </Collapsible>
       </div>
 
-      <SheetFooter className="border-t">
+      <SheetFooter className="border-t sm:flex-row sm:justify-between">
+        {protectUrl && (
+          <Button variant="outline" size="sm" asChild>
+            <a href={protectUrl} target="_blank" rel="noopener noreferrer">
+              <ExternalLink className="size-3.5" />
+              Open in Protect
+            </a>
+          </Button>
+        )}
         <CopyJsonButton data={raw} />
       </SheetFooter>
     </>

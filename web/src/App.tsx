@@ -98,7 +98,11 @@ export default function App() {
         />
       </div>
       <ServiceSheet service={openService} onOpenChange={(open) => !open && setOpenServiceId(null)} />
-      <EventSheet item={openEvent} onOpenChange={(open) => !open && setOpenEvent(null)} />
+      <EventSheet
+        item={openEvent}
+        controllerHost={status.controllerHost}
+        onOpenChange={(open) => !open && setOpenEvent(null)}
+      />
     </TooltipProvider>
   )
 }

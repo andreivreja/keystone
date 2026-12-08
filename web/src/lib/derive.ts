@@ -465,6 +465,25 @@ export function resolveCameraName(
   return camId || "Unknown camera"
 }
 
+/** Build a direct UniFi Protect timelapse URL for a camera event. */
+export function protectPlaybackUrl(
+  controllerHost: unknown,
+  cameraId: unknown,
+  timestamp: unknown,
+): string | null {
+  const host = str(controllerHost)
+  if (!host) return null
+  const base = /^https?:\/\//i.test(host) ? host.replace(/\/+$/, "") : `https://${host}`
+  const camId = str(cameraId)
+  if (!/^[0-9a-f]{24}$/i.test(camId)) return `${base}/protect/playback`
+  const ts = Math.trunc(num(timestamp))
+  if (ts <= 0) return `${base}/protect/timelapse/${encodeURIComponent(camId)}`
+  const d = new Date(ts)
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
+  const end = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime()
+  return `${base}/protect/timelapse/${encodeURIComponent(camId)}?start=${start}&end=${end}&time=${ts}`
+}
+
 /** Normalize stored history, recent activity, and embedded snapshots for display. */
 export function toFeedItem(raw: FeedEvent, cameras: KeystoneStatus["cameras"], index: number): FeedItem {
   const camId = str(raw.cameraId)

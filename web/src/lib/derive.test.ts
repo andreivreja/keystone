@@ -14,6 +14,7 @@ import {
   mergeFeed,
   overallHealth,
   overviewSummary,
+  protectPlaybackUrl,
   providerLabel,
   resolveCameraName,
   safeThumb,
@@ -878,5 +879,23 @@ describe("GPU watchdog", () => {
     const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
     expect(view.warning).toContain("first seen in face:scrfd_2.5g")
     expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
+
+describe("protectPlaybackUrl", () => {
+  it("builds a UniFi Protect timelapse deep link with day window and event time", () => {
+    const ts = new Date(2026, 11, 8, 9, 30, 37, 0).getTime()
+    const start = new Date(2026, 11, 8, 0, 0, 0, 0).getTime()
+    const end = new Date(2026, 11, 8, 23, 59, 59, 999).getTime()
+    expect(protectPlaybackUrl("192.0.2.10", "6aa00694005fbb03e400041a", ts)).toBe(
+      `https://192.0.2.10/protect/timelapse/6aa00694005fbb03e400041a?start=${start}&end=${end}&time=${ts}`,
+    )
+  })
+
+  it("falls back to generic playback for non-Protect camera IDs and returns null without host", () => {
+    expect(protectPlaybackUrl("192.0.2.10", "302450F01949", 1796711004856)).toBe(
+      "https://192.0.2.10/protect/playback",
+    )
+    expect(protectPlaybackUrl("", "6aa00694005fbb03e400041a", 1796711004856)).toBeNull()
   })
 })
