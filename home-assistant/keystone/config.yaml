@@ -1,6 +1,6 @@
 name: Keystone
 slug: keystone
-version: "0.1.10"
+version: "0.1.11"
 description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:
@@ -36,6 +36,7 @@ options:
 schema:
   controller_ip: str
   openvino_device: list(AUTO:NPU,GPU,CPU|NPU|GPU|AUTO:GPU,CPU|CPU)
+  trusted_peers: str?
   memory_profile: list(full|balanced|lite)
   embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
   vision_provider: list(ollama|openai-compatible|openai|anthropic|gemini|openvino|disabled)

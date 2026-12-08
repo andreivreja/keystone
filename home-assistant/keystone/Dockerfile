@@ -22,8 +22,7 @@ RUN set -eu; \
     rm -f "$temp_dir"/*-dbgsym_*.deb; \
     apt-get update; \
     apt-get install -y --no-install-recommends "$temp_dir"/*.deb; \
-    rm -rf /var/lib/apt/lists/*; \
-    pip install --no-cache-dir "openvino-genai>=2026.2.0"
+    rm -rf /var/lib/apt/lists/*
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION} AS base-arm64
 FROM base-${TARGETARCH}
 
@@ -39,4 +38,8 @@ RUN mkdir -p /config \
 ENV KEYSTONE_CONFIG=/config/config.yaml
 
 COPY run.py /app/ha-run.py
+RUN install -d -m 0755 /app/ha-bin \
+    && printf '#!/bin/sh\nexec python3 /app/ha-run.py --cli "$@"\n' >/app/ha-bin/keystone \
+    && chmod 0755 /app/ha-bin/keystone
+ENV PATH=/app/ha-bin:$PATH
 ENTRYPOINT ["python3", "/app/ha-run.py"]
