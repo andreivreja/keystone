@@ -441,6 +441,12 @@ export function itemCategories(item: FeedEvent): Category[] {
   return cats
 }
 
+const PROTECT_CAMERA_ID_RE = /^[0-9a-f]{24}$/i
+
+function cameraEntryName(v: unknown): string {
+  return typeof v === "string" ? v.trim() : v && typeof v === "object" ? str((v as { name?: string }).name) : ""
+}
+
 export function resolveCameraName(
   camId: string,
   explicitName: unknown,
@@ -449,15 +455,13 @@ export function resolveCameraName(
   const exp = str(explicitName)
   if (exp && exp !== camId) return exp
   if (camId && cameras && typeof cameras === "object") {
-    const pick = (v: unknown) =>
-      typeof v === "string" ? v.trim() : v && typeof v === "object" ? str((v as { name?: string }).name) : ""
-    const direct = pick(cameras[camId])
+    const direct = cameraEntryName(cameras[camId])
     if (direct) return direct
     const norm = (s: string) => s.replace(/[:-]/g, "").trim().toUpperCase()
     const target = norm(camId)
     for (const [k, v] of Object.entries(cameras)) {
       if (norm(k) === target) {
-        const name = pick(v)
+        const name = cameraEntryName(v)
         if (name) return name
       }
     }
@@ -465,23 +469,44 @@ export function resolveCameraName(
   return camId || "Unknown camera"
 }
 
+function resolveProtectCameraId(
+  camId: string,
+  cameraName: unknown,
+  cameras: KeystoneStatus["cameras"],
+): string | null {
+  if (PROTECT_CAMERA_ID_RE.test(camId)) return camId
+  if (!cameras || typeof cameras !== "object") return null
+  const name = resolveCameraName(camId, cameraName, cameras)
+  if (!name || name === camId || name === "Unknown camera") return null
+  const target = name.toLowerCase()
+  const matches: string[] = []
+  for (const [k, v] of Object.entries(cameras)) {
+    if (PROTECT_CAMERA_ID_RE.test(k) && cameraEntryName(v).toLowerCase() === target) {
+      matches.push(k)
+    }
+  }
+  return matches.length === 1 ? matches[0] : null
+}
+
 /** Build a direct UniFi Protect timelapse URL for a camera event. */
 export function protectPlaybackUrl(
   controllerHost: unknown,
   cameraId: unknown,
   timestamp: unknown,
+  cameraName?: unknown,
+  cameras?: KeystoneStatus["cameras"],
 ): string | null {
   const host = str(controllerHost)
   if (!host) return null
   const base = /^https?:\/\//i.test(host) ? host.replace(/\/+$/, "") : `https://${host}`
-  const camId = str(cameraId)
-  if (!/^[0-9a-f]{24}$/i.test(camId)) return `${base}/protect/playback`
+  const protectId = resolveProtectCameraId(str(cameraId), cameraName, cameras)
+  if (!protectId) return `${base}/protect/playback`
   const ts = Math.trunc(num(timestamp))
-  if (ts <= 0) return `${base}/protect/timelapse/${encodeURIComponent(camId)}`
+  if (ts <= 0) return `${base}/protect/timelapse/${encodeURIComponent(protectId)}`
   const d = new Date(ts)
   const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime()
   const end = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime()
-  return `${base}/protect/timelapse/${encodeURIComponent(camId)}?start=${start}&end=${end}&time=${ts}`
+  return `${base}/protect/timelapse/${encodeURIComponent(protectId)}?start=${start}&end=${end}&time=${ts}`
 }
 
 /** Normalize stored history, recent activity, and embedded snapshots for display. */

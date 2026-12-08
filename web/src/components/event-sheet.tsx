@@ -18,6 +18,7 @@ import {
 import type { FeedItem } from "@/lib/derive"
 import { audioChip, FACE_REJECT_HINTS, itemKind, protectPlaybackUrl, uniquePlates } from "@/lib/derive"
 import { fmtDateTime, fmtLatency, fmtPercent, num } from "@/lib/format"
+import type { KeystoneStatus } from "@/lib/types"
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -46,24 +47,34 @@ function Rows({ rows }: { rows: [string, React.ReactNode][] }) {
 export function EventSheet({
   item,
   controllerHost,
+  cameras,
   onOpenChange,
 }: {
   item: FeedItem | null
   controllerHost?: string
+  cameras?: KeystoneStatus["cameras"]
   onOpenChange: (open: boolean) => void
 }) {
   return (
     <Sheet open={Boolean(item)} onOpenChange={onOpenChange}>
       <SheetContent className="w-full gap-0 outline-none sm:max-w-lg" onOpenAutoFocus={focusSheet}>
-        {item && <EventDetail item={item} controllerHost={controllerHost} />}
+        {item && <EventDetail item={item} controllerHost={controllerHost} cameras={cameras} />}
       </SheetContent>
     </Sheet>
   )
 }
 
-function EventDetail({ item, controllerHost }: { item: FeedItem; controllerHost?: string }) {
+function EventDetail({
+  item,
+  controllerHost,
+  cameras,
+}: {
+  item: FeedItem
+  controllerHost?: string
+  cameras?: KeystoneStatus["cameras"]
+}) {
   const kind = itemKind(item)
-  const protectUrl = protectPlaybackUrl(controllerHost, item.cameraId, item.timestamp)
+  const protectUrl = protectPlaybackUrl(controllerHost, item.cameraId, item.timestamp, item.cameraName, cameras)
   const plates = uniquePlates(item)
   const audio = audioChip(item)
   const transcript = String(item.transcript ?? "").trim()

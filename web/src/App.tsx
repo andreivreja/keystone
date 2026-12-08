@@ -101,6 +101,7 @@ export default function App() {
       <EventSheet
         item={openEvent}
         controllerHost={status.controllerHost}
+        cameras={status.cameras}
         onOpenChange={(open) => !open && setOpenEvent(null)}
       />
     </TooltipProvider>

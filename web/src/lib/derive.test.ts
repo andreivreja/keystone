@@ -887,15 +887,36 @@ describe("protectPlaybackUrl", () => {
     const ts = new Date(2026, 11, 8, 9, 30, 37, 0).getTime()
     const start = new Date(2026, 11, 8, 0, 0, 0, 0).getTime()
     const end = new Date(2026, 11, 8, 23, 59, 59, 999).getTime()
-    expect(protectPlaybackUrl("192.0.2.10", "6aa00694005fbb03e400041a", ts)).toBe(
-      `https://192.0.2.10/protect/timelapse/6aa00694005fbb03e400041a?start=${start}&end=${end}&time=${ts}`,
+    expect(protectPlaybackUrl("192.0.2.10", "0123456789abcdef01234567", ts)).toBe(
+      `https://192.0.2.10/protect/timelapse/0123456789abcdef01234567?start=${start}&end=${end}&time=${ts}`,
     )
   })
 
-  it("falls back to generic playback for non-Protect camera IDs and returns null without host", () => {
-    expect(protectPlaybackUrl("192.0.2.10", "302450F01949", 1796711004856)).toBe(
+  it("resolves AI Port MAC camera IDs to the matching 24-char Protect camera ID via status.cameras", () => {
+    const ts = new Date(2026, 11, 8, 9, 30, 37, 0).getTime()
+    const start = new Date(2026, 11, 8, 0, 0, 0, 0).getTime()
+    const end = new Date(2026, 11, 8, 23, 59, 59, 999).getTime()
+    const cameras = {
+      AABBCCDDEEFF: "Side Gate",
+      "0123456789abcdef01234567": "Side Gate",
+      "fedcba9876543210fedcba98": "Driveway",
+    }
+    expect(protectPlaybackUrl("192.0.2.10", "AABBCCDDEEFF", ts, "Side Gate", cameras)).toBe(
+      `https://192.0.2.10/protect/timelapse/0123456789abcdef01234567?start=${start}&end=${end}&time=${ts}`,
+    )
+  })
+
+  it("falls back to generic playback for unresolved or ambiguous camera IDs and returns null without host", () => {
+    expect(protectPlaybackUrl("192.0.2.10", "AABBCCDDEEFF", 1796711004856)).toBe(
       "https://192.0.2.10/protect/playback",
     )
-    expect(protectPlaybackUrl("", "6aa00694005fbb03e400041a", 1796711004856)).toBeNull()
+    const ambiguous = {
+      "0123456789abcdef01234567": "Yard",
+      "fedcba9876543210fedcba98": "Yard",
+    }
+    expect(protectPlaybackUrl("192.0.2.10", "AABBCCDDEEFF", 1796711004856, "Yard", ambiguous)).toBe(
+      "https://192.0.2.10/protect/playback",
+    )
+    expect(protectPlaybackUrl("", "0123456789abcdef01234567", 1796711004856)).toBeNull()
   })
 })
