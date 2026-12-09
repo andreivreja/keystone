@@ -314,6 +314,7 @@ class KeystoneRuntime:
         worker = self.worker.status() if self.worker else {}
         return {
             **self.lpr.status(),
+            **worker.get("lprReader", {"reader": "local"}),
             "aiKeyEvents": worker.get("lprEvents", 0),
             "aiKeyPlates": worker.get("lprPlates", 0),
             "aiKeyUploads": worker.get("lprUploads", 0),
@@ -676,6 +677,9 @@ class KeystoneRuntime:
         self._stopping = True
         if self.control is not None:
             self.control.on_adopted = None
+        close_flv_sinks = getattr(self.aiport, "close_flv_sinks", None)
+        if close_flv_sinks is not None:
+            await close_flv_sinks()
         if self._mgmt_runner is not None:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None

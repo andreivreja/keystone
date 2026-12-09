@@ -1,6 +1,6 @@
 name: Keystone
 slug: keystone
-version: "0.1.11"
+version: "0.1.13"
 description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:
@@ -39,6 +39,7 @@ schema:
   trusted_peers: str?
   memory_profile: list(full|balanced|lite)
   embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
+  acceleration: list(auto|cpu|disabled)?
   vision_provider: list(ollama|openai-compatible|openai|anthropic|gemini|openvino|disabled)
   vision_base_url: url?
   vision_model: str?
