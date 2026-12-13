@@ -89,7 +89,14 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_camera_id
+from .config import (
+    AIPORT_OBJECT_TYPES,
+    PROTECT_API_PORT,
+    CameraContextConfig,
+    Config,
+    non_ubiquiti_mac_hint,
+    normalize_camera_id,
+)
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -115,6 +122,9 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+_AIPORT_INITIAL_BACKOFF_S = 1.0
+_AIPORT_MAX_BACKOFF_S = 30.0
+_AIPORT_STABLE_SECONDS = 10.0
 _FULL_FRAME = {(0, 0), (1000, 0), (1000, 1000), (0, 1000)}
 
 
@@ -388,6 +398,9 @@ ANALYZER_STALL_SECONDS = 180
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
 ANALYZER_EXIT_WARN_INTERVAL_S = 300.0
+# Repeated mid-stream VA-API hardware failures within this window fall back to software decode.
+ANALYZER_HW_FAILURE_LIMIT = 3
+ANALYZER_HW_FAILURE_WINDOW_S = 600.0
 DIRECT_RTSP_MAX_LAG_MS = 10_000
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
@@ -398,9 +411,11 @@ LPR_MOTION_INTERVAL_S = 2.5
 # Skip optional motion crops when current frame lag exceeds this threshold.
 MOTION_CROP_MAX_LAG_MS = 4_000
 MOTION_CROP_QUIET_REF_INTERVAL_S = 30.0
+# Drop an unrefreshed quiet reference once sun/shadow angles have drifted significantly.
+MOTION_CROP_QUIET_REF_MAX_AGE_S = 180.0
 SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 # Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
-SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate", "package"})
+SMART_DETECT_OBJECT_TYPES = frozenset(AIPORT_OBJECT_TYPES)
 
 
 def person_face_regions(
@@ -454,8 +469,8 @@ _NETWORK_FAILURE = re.compile(
     re.IGNORECASE,
 )
 _HARDWARE_FAILURE = re.compile(
-    r"va-?api|hwaccel|hwdownload|hwframe download|renderd|\bihd|libva|device creation failed|"
-    r"vaprofile|processing pipeline config|"
+    r"va-?api|hwaccel|hwdownload|hwframe download|failed to sync surface|renderd|\bihd|libva|"
+    r"device creation failed|vaprofile|processing pipeline config|"
     r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
@@ -479,6 +494,7 @@ def analyzer_video_filter(
     *,
     vaapi: bool = False,
     hwaccel: str | None = None,
+    vaapi_sync_every_surface: bool = False,
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     relative_pts: bool = False,
@@ -491,10 +507,18 @@ def analyzer_video_filter(
     there is no separate snapshot output).
 
     When ``vaapi=True`` (or ``hwaccel="vaapi"``), frames stay on GPU surfaces through ``fps`` and
-    ``scale_vaapi`` so only the downscaled ``detect_fps`` frames are copied to system RAM. When
-    ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces through ``fps`` before
-    ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
-    fail instead of silently falling back to software decode while Keystone reports VideoToolbox.
+    ``scale_vaapi`` by default so only the downscaled ``detect_fps`` frames are copied to system
+    RAM. Passing ``vaapi_sync_every_surface=True`` moves ``scale_vaapi`` (capped at
+    ``max(max_width, snapshot_max_width)`` with ``format=nv12``) and ``hwdownload,format=nv12``
+    before ``fps`` (and ``setpts``) so every decoded frame passes through ``scale_vaapi`` and
+    ``hwdownload`` before ``fps`` drops frames (synchronizing each decoded surface in passthrough
+    or its VPP output when scaling/converting), working around ``Failed to sync surface`` in
+    Intel's iHD driver (intel/media-driver#2033) while keeping 10-bit HEVC (``p010le``) conversion
+    and 4K+ downscaling on the GPU. Keeping ``-hwaccel_output_format vaapi`` with an explicit VA-API filter also makes
+    FFmpeg fail on software frames instead of silently falling back to software decode while
+    Keystone reports VA-API. When ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces
+    through ``fps`` before ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output provides
+    the same fail-fast behavior for VideoToolbox.
 
     With ``snapshot_max_width``, this is instead a -filter_complex graph that splits every sampled
     frame into ``[det]`` (``max_width``) and ``[snap]`` (``snapshot_max_width``) outputs, so the
@@ -504,12 +528,18 @@ def analyzer_video_filter(
     sample = f"fps={detect_fps}"
     if relative_pts:
         sample = "setpts=PTS-STARTPTS," + sample
-    if hwaccel == "videotoolbox":
+    scale_on_vaapi = vaapi
+    if vaapi and vaapi_sync_every_surface:
+        sample = f"{_analyzer_scale(max(max_width, snapshot_max_width), vaapi=True)},{sample}"
+        if not snapshot_max_width:
+            return sample
+        scale_on_vaapi = False
+    elif hwaccel == "videotoolbox":
         sample += f",hwdownload,format={videotoolbox_format}"
-    detect = _analyzer_scale(max_width, vaapi=vaapi)
+    detect = _analyzer_scale(max_width, vaapi=scale_on_vaapi)
     if not snapshot_max_width:
         return f"{sample},{detect}"
-    snapshot = _analyzer_scale(snapshot_max_width, vaapi=vaapi)
+    snapshot = _analyzer_scale(snapshot_max_width, vaapi=scale_on_vaapi)
     return f"[0:v:0]{sample},split=2[d][s];[d]{detect}[det];[s]{snapshot}[snap]"
 
 
@@ -521,6 +551,7 @@ def build_analyzer_ffmpeg_args(
     analyze_max_width: int,
     vaapi_device: str | None = None,
     hwaccel_backend: str | None = None,
+    vaapi_sync_every_surface: bool = False,
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
@@ -580,12 +611,15 @@ def build_analyzer_ffmpeg_args(
                 vaapi_device,
                 "-hwaccel_output_format",
                 "vaapi",
+                "-hwaccel_flags",
+                "+allow_profile_mismatch",
             ]
         )
     video_filter = analyzer_video_filter(
         detect_fps,
         analyze_max_width,
         hwaccel=filter_hwaccel,
+        vaapi_sync_every_surface=vaapi_sync_every_surface,
         videotoolbox_format=videotoolbox_format,
         snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
         relative_pts=replay,
@@ -942,6 +976,7 @@ class AiPortService:
         self._retiring_tasks: dict[int, asyncio.Task[None]] = {}
 
         self.connected = False
+        self._connected_at: float | None = None
         self.authenticated = False
         self.connections = 0
         self.last_error: str | None = None
@@ -1618,6 +1653,7 @@ class AiPortService:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
         self.connected = False
+        self._connected_at = None
         self.authenticated = False
         return cleanup_ok
 
@@ -1640,27 +1676,46 @@ class AiPortService:
         return url, headers
 
     async def _run_loop(self) -> None:
-        backoff = 1.0
+        backoff = _AIPORT_INITIAL_BACKOFF_S
         while not self._stopping:
             self._wake.clear()
             has_token = bool((self.store.state.get("management") or {}).get("token"))
             if not self.adopted and not has_token:
+                backoff = _AIPORT_INITIAL_BACKOFF_S
                 # Wait until Protect calls POST /api/1.2/manage
                 await self._wake.wait()
                 continue
+            self._connected_at = None
             try:
                 await self._connect_once()
-                backoff = 1.0
+                if self._stopping:
+                    return
+                if not self.adopted and not (self.store.state.get("management") or {}).get("token"):
+                    backoff = _AIPORT_INITIAL_BACKOFF_S
+                    continue
+                reason = "closed by controller"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._stopping:
+                    return
                 self.connected = False
                 self.authenticated = False
                 self.last_error = redact_credentials(f"{type(exc).__name__}: {exc}")
-                LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
-                backoff = min(30.0, backoff * 2)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+                reason = self.last_error
+            if (
+                self._connected_at is not None
+                and (time.monotonic() - self._connected_at) >= _AIPORT_STABLE_SECONDS
+            ):
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            wait_s = backoff
+            backoff = min(_AIPORT_MAX_BACKOFF_S, backoff * 2)
+            LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", reason, wait_s)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            except TimeoutError:
+                pass
 
     async def _send_msg(
         self,
@@ -1721,6 +1776,7 @@ class AiPortService:
                 if not superseded:
                     self._ws = ws
                     self.connected = True
+                    self._connected_at = time.monotonic()
                     self.authenticated = False
                     self.last_error = None
                     self.connections += 1
@@ -1790,13 +1846,33 @@ class AiPortService:
                         # handler before it persists the unadopted state. A failed or
                         # superseded reset leaves the connection alive.
                         if await self._handle_msg(parsed, epoch, generation):
-                            break
+                            return
                         continue
                     task = asyncio.create_task(
                         self._handle_msg(parsed, epoch, generation)
                     )
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
+                close_code = getattr(ws, "close_code", None)
+                if (
+                    not self._stopping
+                    and generation == self._adoption_generation
+                    and close_code not in (None, 1000, 1001)
+                ):
+                    hint = ""
+                    if (
+                        close_code == 1006
+                        and self.adopted
+                        and self._connected_at is not None
+                        and (time.monotonic() - self._connected_at) < _AIPORT_STABLE_SECONDS
+                    ):
+                        hint = non_ubiquiti_mac_hint(
+                            self.mac,
+                            configured_mac=self.config.aiport.mac,
+                            config_key="aiport.mac",
+                            target="aiport",
+                        )
+                    raise ConnectionError(f"AI Port WSS closed (close_code={close_code}){hint}")
             finally:
                 owned: list[asyncio.Task[None]] = []
                 if time_sync_task is not None:
@@ -3187,6 +3263,7 @@ class AiPortService:
                 stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
                 reentry_ms=int(self.config.aiport.reentry_seconds * 1000),
                 frame_aspect=cam.width / cam.height,
+                thumbnail_priority=tuple(self.config.aiport.thumbnail_priority),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
@@ -4050,16 +4127,6 @@ class AiPortService:
             return []
         gate = crops.gate
         blobs = gate.motion_blobs(limit, [d.box_norm for d in found], mask=crops.zone_mask)
-        focus = cam.tracker.crop_focus_boxes(crops.types, limit) if cam.tracker is not None else []
-        # Fresh foreground-moving blobs come first so moving objects aren't starved by an old box;
-        # active crop tracks stay focused only while they still stand out from the background.
-        targets: list[tuple[float, float, float, float]] = list(blobs)
-        for box in focus:
-            if gate.box_has_foreground(box) and not any(_iou_norm(box, tb) >= 0.2 for tb in targets):
-                targets.append(box)
-        targets = targets[:limit]
-        if not targets:
-            return []
 
         def _center_in(inner: tuple[float, float, float, float], outer: tuple[float, float, float, float]) -> bool:
             return (
@@ -4067,8 +4134,21 @@ class AiPortService:
                 and outer[1] <= (inner[1] + inner[3]) * 0.5 <= outer[3]
             )
 
+        def _boxes_overlap(
+            a: tuple[float, float, float, float], b: tuple[float, float, float, float],
+        ) -> bool:
+            return not (a[2] + 0.01 < b[0] or b[2] + 0.01 < a[0] or a[3] + 0.01 < b[1] or b[3] + 0.01 < a[1])
+
         extra: list[Detection] = []
         if crops.size is not None:
+            focus = cam.tracker.crop_focus_boxes(crops.types, limit) if cam.tracker is not None else []
+            # Fresh foreground-moving blobs come first so moving objects aren't starved by an old box;
+            # active crop tracks stay focused only while they still stand out from the background.
+            targets: list[tuple[float, float, float, float]] = list(blobs)
+            for box in focus:
+                if gate.box_has_foreground(box) and not any(_iou_norm(box, tb) >= 0.2 for tb in targets):
+                    targets.append(box)
+            targets = targets[:limit]
             crop_rects: list[tuple[float, float, float, float]] = []
             for tb in targets:
                 rect = center_crop_box(tb, *crops.size)
@@ -4081,6 +4161,9 @@ class AiPortService:
                 for d in raw:
                     if d.object_type not in crops.types:
                         continue
+                    # Drop unrelated static background lookalikes elsewhere in the 640x640 crop.
+                    if not any(_boxes_overlap(d.box_norm, tb) for tb in targets):
+                        continue
                     if any(
                         o.object_type == d.object_type
                         and (_center_in(d.box_norm, o.box_norm) or _iou_norm(o.box_norm, d.box_norm) >= nms_thresh)
@@ -4089,10 +4172,12 @@ class AiPortService:
                         continue
                     extra.append(d)
 
-        if "animal" in crops.types and self.animal_spotter.enabled:
+        if blobs and "animal" in crops.types and self.animal_spotter.enabled:
             known = found + extra
+            # Classify only fresh moving blobs with CLIP; static paused crop-focus boxes would
+            # re-score identical pixels against the same quiet reference and self-confirm.
             unexplained = [
-                tb for tb in targets
+                tb for tb in blobs
                 if not any(
                     _iou_norm(tb, d.box_norm) >= 0.25 or _center_in(tb, d.box_norm)
                     for d in known
@@ -4115,11 +4200,13 @@ class AiPortService:
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
+        midstream_hw_failures: deque[float] = deque()
         next_exit_warning_at = float("-inf")
         baseline_seeded = False
         # A late verification must only update the cache of the stream that submitted it.
         animal_decisions: list[AnimalDecision] = []
         schedule = MotionDecoderSchedule(time.monotonic())
+        vaapi_sync_every_surface = False
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
@@ -4240,6 +4327,7 @@ class AiPortService:
                     analyze_max_width=analyze_width,
                     vaapi_device=vaapi_device,
                     hwaccel_backend=hwaccel,
+                    vaapi_sync_every_surface=vaapi_sync_every_surface,
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
@@ -4506,7 +4594,9 @@ class AiPortService:
                                 schedule.checked(now_mono)
                                 continue
 
-                        if motion_gate.scene_transition:
+                        if motion_gate.scene_transition or (
+                            quiet_ref and now_mono - quiet_ref_at >= MOTION_CROP_QUIET_REF_MAX_AGE_S
+                        ):
                             quiet_ref = b""
                         crop_types = (
                             frozenset(cam.enabled_types & configured_crop_types)
@@ -4611,7 +4701,6 @@ class AiPortService:
                                 ):
                                     quiet_ref = crop_image
                                     quiet_ref_at = now_mono
-                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
                                     dets,
@@ -4628,12 +4717,13 @@ class AiPortService:
                                     and self._lpr_ready_for(cam)
                                     and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
                                 )
-                                # Tracks, motion crops, and plate scans share one higher-resolution frame.
+                                # Tracks, face scans, motion crops, and plate scans share the higher-resolution frame.
                                 if all_dets or scan_standalone_plates:
                                     if snapshot_fetched:
                                         snapshot_frame = hi_res or frame
                                     elif snapshot_frames is not None:
                                         snapshot_frame = await snapshot_frames.frame(frame_index) or frame
+                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono)
                                 if scan_standalone_plates:
                                     for plate in await self._scan_plates(cam, snapshot_frame, wall_ms, []):
                                         det = Detection(
@@ -4805,21 +4895,72 @@ class AiPortService:
                 retrying_videotoolbox_format = True
                 continue
             excerpt = " ".join(diagnostic.split())[:240]
+            if (
+                (hardware_error or network_timeout)
+                and hwaccel == "vaapi"
+                and not vaapi_sync_every_surface
+                and "failed to sync surface" in diagnostic.lower()
+            ):
+                vaapi_sync_every_surface = True
+                LOG.warning(
+                    "AI Port analyzer VA-API hit surface sync failure for %s (rc=%s); "
+                    "retrying with per-frame download before fps%s",
+                    cam.device_id,
+                    rc,
+                    f" ({excerpt})" if excerpt else "",
+                )
+                continue
             if not hardware_error:
                 zero_frame_failures = 0
             else:
+                backend_label = "VA-API" if hwaccel == "vaapi" else "VideoToolbox"
+                disable_hwaccel = False
                 if frames_this_run == 0:
                     zero_frame_failures += 1
-                if hardware_failure or zero_frame_failures >= 3:
+                    disable_hwaccel = bool(hardware_failure or zero_frame_failures >= 3)
+                elif hardware_failure and hwaccel == "vaapi":
+                    now = time.monotonic()
+                    cutoff = now - ANALYZER_HW_FAILURE_WINDOW_S
+                    while midstream_hw_failures and midstream_hw_failures[0] <= cutoff:
+                        midstream_hw_failures.popleft()
+                    midstream_hw_failures.append(now)
+                    if len(midstream_hw_failures) >= ANALYZER_HW_FAILURE_LIMIT:
+                        disable_hwaccel = True
+                    else:
+                        LOG.warning(
+                            "AI Port analyzer %s failed mid-stream for %s after %d %s (rc=%s; %d/%d in %.0fs); retrying %s%s",
+                            backend_label,
+                            cam.device_id,
+                            frames_this_run,
+                            "frame" if frames_this_run == 1 else "frames",
+                            rc,
+                            len(midstream_hw_failures),
+                            ANALYZER_HW_FAILURE_LIMIT,
+                            ANALYZER_HW_FAILURE_WINDOW_S,
+                            backend_label,
+                            f" ({excerpt})" if excerpt else "",
+                        )
+                elif hardware_failure:
+                    disable_hwaccel = True
+                if disable_hwaccel:
+                    if decoder_stalled:
+                        reason = "it produced no frames from the camera stream"
+                    elif frames_this_run > 0 and hwaccel == "vaapi":
+                        reason = (
+                            f"{len(midstream_hw_failures)} mid-stream ffmpeg failures in "
+                            f"{ANALYZER_HW_FAILURE_WINDOW_S:.0f}s (rc={rc})"
+                        )
+                    else:
+                        reason = f"ffmpeg failure (rc={rc})"
                     cam.hwaccel_disabled = True
+                    midstream_hw_failures.clear()
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
                     LOG.warning(
                         "AI Port analyzer disabling %s for %s after %s; using software decode%s",
-                        "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
+                        backend_label,
                         cam.device_id,
-                        "it produced no frames from the camera stream" if decoder_stalled
-                        else f"ffmpeg failure (rc={rc})",
+                        reason,
                         f" ({excerpt})" if excerpt else "",
                     )
                     continue
