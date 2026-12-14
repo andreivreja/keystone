@@ -32,6 +32,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 import wave
 import zlib
 from collections.abc import Mapping
@@ -576,13 +577,54 @@ def _normalize_window(window: np.ndarray) -> np.ndarray:
     return 0.95 * np.tanh(window * (gain / 0.95))
 
 
+_ALWAYS_HALLUCINATED_PHRASES = frozenset({
+    "thanks for watching",
+    "thank you for watching",
+    "multumesc pentru vizionare",
+    "multumim pentru vizionare",
+    "va multumesc pentru vizionare",
+    "va multumim pentru vizionare",
+    "sa va multumesc pentru vizionare",
+    "sa va multumim pentru vizionare",
+    "va multumesc ca ati urmarit",
+    "va multumim ca ati urmarit",
+    "nu uitati sa va abonati",
+    "abonati va la canal",
+    "abonati va la canalul meu",
+    "abonati va la canalul nostru",
+})
+_ALWAYS_HALLUCINATED_PREFIXES = (
+    "subtitrare realizata de ",
+    "subtitrari realizate de ",
+)
+_UNCERTAIN_HALLUCINATED_PHRASES = frozenset({
+    "thank you",
+    "thank you very much",
+    "bye",
+    "multumesc",
+    "multumesc frumos",
+    "multumesc mult",
+    "va multumesc",
+    "multumim",
+    "va multumim",
+    "la revedere",
+    "pa",
+})
+
+
+def _fold_phrase(text: str) -> tuple[list[str], str]:
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    words = re.findall(r"\w+", ascii_text)
+    return words, " ".join(words)
+
+
 def _hallucinated_text(text: str, uncertain: bool) -> bool:
-    words = re.findall(r"\w+", text.casefold())
-    phrase = " ".join(words)
-    if not words or phrase in {"thanks for watching", "thank you for watching"}:
+    words, phrase = _fold_phrase(text)
+    if not words or phrase in _ALWAYS_HALLUCINATED_PHRASES or phrase.startswith(_ALWAYS_HALLUCINATED_PREFIXES):
         return True
     # Both are common at doors too. Keep confident, standalone thanks and farewells.
-    if uncertain and phrase in {"thank you", "thank you very much", "bye"}:
+    if uncertain and phrase in _UNCERTAIN_HALLUCINATED_PHRASES:
         return True
     # A whole segment stuck repeating the same word or short phrase.
     return any(

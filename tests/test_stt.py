@@ -548,6 +548,15 @@ def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypa
     ("Hello", True, False), ("Leave it at the gate", True, False),
     ("Thank you for the package.", True, False), ("Go, go!", False, False),
     ("Please wait! Please wait! Please wait! Please wait!", False, True),
+    ("Să vă mulțumim pentru vizionare.", False, True),
+    ("Mulțumesc pentru vizionare!", False, True),
+    ("Subtitrare realizată de TVR.", False, True),
+    ("Mulțumesc frumos.", True, True),
+    ("Mulțumesc frumos.", False, False),
+    ("La revedere.", True, True),
+    ("La revedere.", False, False),
+    ("Mulțumesc pentru colet!", True, False),
+    ("Lasă-l la poartă, te rog.", True, False),
 ])
 def test_hallucination_guard(text, uncertain, reject):
     assert stt_mod._hallucinated_text(text, uncertain) is reject
