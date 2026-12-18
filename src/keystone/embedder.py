@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import math
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -15,6 +14,7 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.adapters import l2_normalize as _l2_normalize
 from PIL import Image
 
 from .brand import USER_AGENT
@@ -175,15 +175,7 @@ class BatchTextEmbedder(Protocol):
 
 
 def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
-    arr = [float(v) for v in values]
-    if len(arr) != expected_dim:
-        raise ValueError(f"Expected {expected_dim}-dim vector, got {len(arr)}")
-    if any(not math.isfinite(v) for v in arr):
-        raise ValueError("Embedding contains non-finite values")
-    norm = math.sqrt(math.fsum(v * v for v in arr))
-    if not math.isfinite(norm) or norm <= 0.0:
-        raise ValueError("Embedding has zero norm")
-    return [v / norm for v in arr]
+    return _l2_normalize(values, expected_dim)
 
 
 def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -> np.ndarray:
@@ -293,15 +285,20 @@ class ClipOnnxEmbedder:
         self,
         config: EmbeddingsConfig,
         *,
+        cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
+        allow_spinning: bool = True,
     ) -> None:
         self.config = config
+        self.cache_dir = cache_dir
         self.acceleration = acceleration
+        self.allow_spinning = allow_spinning
         self.model_dir = Path(config.model_dir)
         self.clip_model = normalize_clip_model(config.model)
         default_repo = CLIP_MODEL_SOURCES[self.clip_model][0]
         self.hf_repo = str(config.hf_repo or "").strip() or default_repo
         self.quantization = normalize_quantization(config.quantization, model=self.clip_model)
+        self.cache_id = f"clip:{self.hf_repo}:{self.clip_model}:{self.quantization}"
         self.lazy_text_model = bool(getattr(config, "lazy_text_model", False))
         self.text_idle_unload_seconds = max(
             0.0, float(getattr(config, "text_model_idle_unload_seconds", 0) or 0)
@@ -400,7 +397,9 @@ class ClipOnnxEmbedder:
         sess, provider = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_cuda=True,
             # OpenAI text inputs vary in length, which triggers repeated MIGraphX compilation.
             allow_migraphx=encoder == "vision",
@@ -436,7 +435,9 @@ class ClipOnnxEmbedder:
         cpu, active = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_openvino=False,
             label=f"clip:{encoder}",
         )
@@ -462,7 +463,8 @@ class ClipOnnxEmbedder:
 
         def load_cpu() -> GuardedSession:
             return create_onnx_session(
-                self._vision_path, threads=self.config.threads, allow_openvino=False, label="clip:vision"
+                self._vision_path, threads=self.config.threads, allow_spinning=self.allow_spinning,
+                allow_openvino=False, label="clip:vision",
             )[0]
 
         try:
@@ -731,11 +733,11 @@ class OllamaTextEmbedder:
 
 
 def create_embedder(
-    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
+    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None, cache_dir: Path | None = None
 ) -> Embedder:
     backend = str(config.backend or "clip").strip().lower()
     if backend == "clip":
-        return ClipOnnxEmbedder(config, acceleration=acceleration)
+        return ClipOnnxEmbedder(config, acceleration=acceleration, cache_dir=cache_dir)
     if backend == "ollama":
         normalize_clip_model(config.model, backend=backend)
         return OllamaTextEmbedder(config)

@@ -571,6 +571,7 @@ _SINK_STABLE_SECONDS = 5.0
 _FORMAT_RESTART_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
+_VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
 
@@ -1748,7 +1749,8 @@ class FlvStreamRelay:
             build_flv_tag(_FLV_VIDEO, cached_avc_seq, bootstrap_ts),
         ]
         if cached_aac_seq is not None:
-            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window.
+            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window,
+            # but never after the audio that follows it: Protect drops connections whose audio goes backward (#426).
             default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
             candidate_dts = next(
                 (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
@@ -1758,7 +1760,7 @@ class FlvStreamRelay:
             bootstrap_audio_dts = (
                 candidate_dts
                 if candidate_dts is not None
-                and abs(candidate_dts - default_audio_dts) <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                and candidate_dts - default_audio_dts <= 500 * _FLV_AUDIO_TICKS_PER_MS
                 else default_audio_dts
             )
             chunks.append(build_flv_tag(
@@ -1978,6 +1980,7 @@ class FlvStreamRelay:
             gop_bytes = 0
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
+            last_video_mono = time.monotonic()
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
@@ -1995,6 +1998,11 @@ class FlvStreamRelay:
                     proc.stdout.readexactly(data_size + 4), timeout=20.0
                 )
                 data = body_and_prev[:-4]
+
+                if tag_type == _FLV_VIDEO:
+                    last_video_mono = time.monotonic()
+                elif self._stream_established and time.monotonic() - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
+                    raise TimeoutError(f"no video for {_VIDEO_STALL_TIMEOUT_SECONDS:.0f}s while audio continues")
 
                 if tag_type == _FLV_SCRIPT:
                     cached_metadata = data

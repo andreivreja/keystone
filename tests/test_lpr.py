@@ -1634,7 +1634,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -1681,6 +1683,19 @@ def test_aiport_change_smart_detect_settings_keeps_license_plate(tmp_path: Path)
     plain = _aiport(tmp_path / "plain", lpr=None)
     cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://127.0.0.1/s2", enabled_types={"licensePlate"})
     assert plain._tracker_types(cam2) == {"licensePlate"}
+
+
+def test_aiport_change_smart_detect_settings_logs_payload_at_debug(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc = _aiport(tmp_path)
+    payload = {"deviceID": "CAM1", "enableSmartDetect": [], "zones": {"1": {"objectTypes": ["person"]}}}
+    with caplog.at_level(logging.INFO, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert "ChangeSmartDetectSettings payload" not in caplog.text
+    with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert f"ChangeSmartDetectSettings payload: {json.dumps(payload)}" in caplog.text
 
 
 def _vehicle_det(x: float = 0.2) -> Detection:
